@@ -8,6 +8,7 @@ const { AsyncLocalStorage } = require('node:async_hooks');
 const { randomUUID } = require('node:crypto');
 const { createWhatsApp, createStorage, equal, isPng } = require('./channels');
 const { startTripNotices } = require('./trip-notices');
+const { adminWhatsApp } = require('./whatsapp-admin');
 const dashboard   = require('./dashboard');
 const vale        = require('./vale');
 const { importarExcel, detectarTipo, importarRendimientos, fDif, fRend } = require('./importarExcel');
@@ -93,6 +94,10 @@ async function dispatch(chat, event, data, key, phone) {
 }
 
 const whatsapp = createWhatsApp(process.env, async (chat, phone, message) => {
+  if (chat === 'whatsapp-admin') {
+    return serializar(chat, () => storage.once('whatsapp:' + message.id,
+      () => adminWhatsApp({ phone, message, storage, whatsapp, getOperadores, saveViaje })));
+  }
   if (isAdmin(chat) || !(await getOperadores())[chat]) return;
   const msg = { chat: { id: chat } };
   const key = 'whatsapp:' + message.id;

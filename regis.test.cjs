@@ -26,6 +26,7 @@ test('piloto con Express, Sheets y proveedores simulados', async t => {
     WHATSAPP_TOKEN: 'mock-token', WHATSAPP_APP_SECRET: 'mock-secret', WHATSAPP_VERIFY_TOKEN: 'mock-verify',
     WHATSAPP_TRIP_TEMPLATE: 'aviso_viaje',
     WHATSAPP_OPERATORS: '{"5215550000000":"123456","5215550000001":"654321"}',
+    WHATSAPP_ADMIN_PHONE: '525550000123',
     GOOGLE_CREDENTIALS: '{}', GEMINI_API_KEY: '',
   });
   delete process.env.WEBHOOK_URL;
@@ -163,6 +164,22 @@ test('piloto con Express, Sheets y proveedores simulados', async t => {
   await inbound('fuel-save', button('dv_ok'));
   assert.equal(tables.Diesel.length, 2);
   assert.match(tables.Diesel[1][9], /^regis_/);
+
+  const admin = '525550000123';
+  await inbound('admin-menu', text('Hola'), admin);
+  assert.match(outbound.at(-1).interactive.body.text, /administración/);
+  const count = tables.Viajes.length;
+  await inbound('admin-start', button('admin_new'), admin);
+  await inbound('admin-op', button('admin_operator_123456'), admin);
+  for (const [i, value] of ['Cliente nuevo', 'León', '02/12/2026', '08:00'].entries()) {
+    await inbound('admin-field-' + i, text(value), admin);
+  }
+  await inbound('operator-cannot-save', button('admin_save'));
+  assert.equal(tables.Viajes.length, count);
+  await inbound('admin-save', button('admin_save'), admin);
+  await inbound('admin-save-again', button('admin_save'), admin);
+  assert.equal(tables.Viajes.length, count + 1);
+  assert.equal(tables.Viajes.at(-1)[5], 'Rafael');
 
   // Ana ya inició una ventana de atención con su mensaje anterior.
 

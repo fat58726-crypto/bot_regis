@@ -17,6 +17,10 @@ function checked(response, operation) {
 
 function createWhatsApp(env, sendUpdate, storage) {
   const links = JSON.parse(env.WHATSAPP_OPERATORS || '{}');
+  const adminPhone = env.WHATSAPP_ADMIN_PHONE || '';
+  if (adminPhone && (!/^[1-9]\d{7,14}$/.test(adminPhone) || Object.hasOwn(links, adminPhone))) {
+    throw new Error('Número de administración inválido o duplicado');
+  }
   const byChat = new Map();
   for (const [phone, chat] of Object.entries(links)) {
     if (!/^[1-9]\d{7,14}$/.test(phone) || !/^\d+$/.test(String(chat)) || byChat.has(String(chat))) {
@@ -164,11 +168,11 @@ function createWhatsApp(env, sendUpdate, storage) {
             if (String(change.value?.metadata?.phone_number_id) !== env.WHATSAPP_PHONE_ID) continue;
             for (const message of change.value.messages || []) {
               let phone = message.from;
-              if (env.WHATSAPP_PILOT_ONLY === 'true' && !Object.hasOwn(links, phone) && /^521\d{10}$/.test(phone)) {
+              if (env.WHATSAPP_PILOT_ONLY === 'true' && phone !== adminPhone && !Object.hasOwn(links, phone) && /^521\d{10}$/.test(phone)) {
                 phone = '52' + phone.slice(3);
               }
-              if (!Object.hasOwn(links, phone) || !message.id) continue;
-              const chat = String(links[phone]);
+              if (!message.id || (!Object.hasOwn(links, phone) && phone !== adminPhone)) continue;
+              const chat = phone === adminPhone ? 'whatsapp-admin' : String(links[phone]);
               const stamp = Math.min(Date.now(), Number(message.timestamp) * 1000);
               if (Number.isFinite(stamp) && stamp > (windows.get(phone) || 0)) {
                 windows.set(phone, stamp);
