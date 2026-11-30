@@ -1190,10 +1190,9 @@ process.on('unhandledRejection', e => console.error('unhandledRejection:', e));
 // ═══════════════════════════════════════════════════════════
 //   DASHBOARD ADMIN
 // ═══════════════════════════════════════════════════════════
-app.get('/dashboard', (req, res) => {
-  const TOKEN_DASHBOARD = process.env.DASHBOARD_TOKEN || 'regis2024';
-  if (req.query.token !== TOKEN_DASHBOARD) return res.status(401).send('No autorizado');
-  res.sendFile(path.join(__dirname, 'public', 'vista-admin.html'));
+app.get('/dashboard', (_req, res) => {
+  res.set({ 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' });
+  res.redirect(302, 'https://regis-whatsapp-prueba-production.up.railway.app/dashboard#viajes');
 });
  
 app.get('/api/admin', async (req, res) => {
