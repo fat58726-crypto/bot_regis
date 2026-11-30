@@ -41,7 +41,12 @@ function createWhatsApp(env, sendUpdate) {
       body: JSON.stringify({ messaging_product: 'whatsapp', to: phone, ...payload }),
       signal: AbortSignal.timeout(15000),
     });
-    checked(response, 'WhatsApp mensajes');
+    if (!response.ok) {
+      const detail = await response.json().catch(() => ({}));
+      const code = Number(detail.error?.code) || 0;
+      const subcode = Number(detail.error?.error_subcode) || 0;
+      throw Object.assign(new Error('WhatsApp mensajes HTTP ' + response.status), { code: 'WA_' + response.status + '_' + code + '_' + subcode });
+    }
   }
 
   async function sendText(phone, text, options = {}) {
@@ -126,7 +131,10 @@ function createWhatsApp(env, sendUpdate) {
           for (const change of entry.changes || []) {
             if (String(change.value?.metadata?.phone_number_id) !== env.WHATSAPP_PHONE_ID) continue;
             for (const message of change.value.messages || []) {
-              const phone = message.from;
+              let phone = message.from;
+              if (env.WHATSAPP_PILOT_ONLY === 'true' && !Object.hasOwn(links, phone) && /^521\d{10}$/.test(phone)) {
+                phone = '52' + phone.slice(3);
+              }
               if (!Object.hasOwn(links, phone) || !message.id) continue;
               const chat = String(links[phone]);
               const stamp = Math.min(Date.now(), Number(message.timestamp) * 1000);

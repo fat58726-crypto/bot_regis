@@ -27,7 +27,8 @@ const SHEET_DIESEL = process.env.DIESEL_SHEET_ID || '1tEmPW1BGE7MgMXD5iOsLwq8G46
 const DASH_TAB  = process.env.DASHBOARD_TAB  || 'BASE_EXCEL';
 const DASH_CRON = process.env.DASHBOARD_CRON || '0 9 * * 6';          // sábados 9:00 am (hora CDMX)
 const TELEGRAM_SECRET = process.env.TELEGRAM_WEBHOOK_SECRET;
-if (!/^[A-Za-z0-9_-]{24,256}$/.test(TELEGRAM_SECRET || '')) {
+const pilotOnly = process.env.WHATSAPP_PILOT_ONLY === 'true';
+if (!pilotOnly && !/^[A-Za-z0-9_-]{24,256}$/.test(TELEGRAM_SECRET || '')) {
   throw new Error('Configura TELEGRAM_WEBHOOK_SECRET antes del despliegue');
 }
 if (process.env.NODE_ENV === 'production' && !process.env.BOT_DATA_DIR) {
@@ -145,9 +146,19 @@ app.use(express.json({ verify(req, _res, bytes) {
   if (req.path === '/webhooks/whatsapp') req.whatsAppBody = bytes;
 } }));
 app.get('/', (_req, res) => res.send('🚛 Bot Transportes Regis activo'));
-app.get('/health', (_req, res) => res.send('ok'));
+app.get('/health', async (_req, res) => {
+  if (pilotOnly) {
+    try { await getRows(SHEET_BOT, 'Operadores'); }
+    catch (error) {
+      console.error('Lectura de operadores en el piloto:', error.code || error.name);
+      return res.sendStatus(503);
+    }
+  }
+  res.send('ok');
+});
 whatsapp.register(app);
 app.post('/webhooks/telegram', async (req, res) => {
+  if (pilotOnly) return res.sendStatus(404);
   if (!equal(req.get('x-telegram-bot-api-secret-token'), TELEGRAM_SECRET)) return res.sendStatus(403);
   const update = req.body;
   const msg = update.callback_query?.message || update.message;
@@ -1433,6 +1444,7 @@ app.get('/api/admin', async (req, res) => {
 });
  
 app.post('/api/admin/viaje', async (req, res) => {
+  if (pilotOnly) return res.status(403).json({ ok: false, error: 'Asigna los viajes desde el panel principal.' });
 
   try {
     const { fecha, cliente, destino, hora, operador } = req.body;
@@ -1586,6 +1598,7 @@ storage.ready().then(() => app.listen(PORT, async () => {
   console.log(`🚛 Servidor en puerto ${PORT}`);
   console.log(`Administradores configurados: ${ADMIN_IDS.length}`);
   console.log(vale.disponible() ? `🔎 Lectura automática de vales: ACTIVA (${vale.proveedor()})` : '🔎 Lectura automática de vales: desactivada (falta ANTHROPIC_API_KEY o GEMINI_API_KEY)');
+  if (pilotOnly) return;
   try {
     if (ADMIN_IDS.length) dashboard.programar({ bot, chatIds: ADMIN_IDS, getSheets, spreadsheetId: SHEET_BOT, tab: DASH_TAB, panelUrl: panelUrl(), expr: DASH_CRON });
   } catch (e) { console.error('❌ No se pudo programar el resumen semanal:', e.message); }
