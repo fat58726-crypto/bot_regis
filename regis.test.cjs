@@ -30,6 +30,8 @@ test('piloto con Express, Sheets y proveedores simulados', async t => {
     GOOGLE_CREDENTIALS: '{}', GEMINI_API_KEY: '',
   });
   delete process.env.WEBHOOK_URL;
+  const pilot = process.env.REGIS_TEST_PILOT === 'true';
+  process.env.WHATSAPP_PILOT_ONLY = String(pilot);
   delete process.env.ANTHROPIC_API_KEY;
   const tables = {
     Estado: [['chatId','estado_json']],
@@ -108,7 +110,7 @@ test('piloto con Express, Sheets y proveedores simulados', async t => {
   assert.equal((await call('/vista-admin.html')).status, 401);
   assert.equal((await call('/api/admin/foto?id=1234567890')).status, 401);
   assert.equal((await call('/dashboard', { headers: panel })).status, 200);
-  assert.equal((await call('/webhooks/telegram', { method: 'POST' })).status, 403);
+  assert.equal((await call('/webhooks/telegram', { method: 'POST' })).status, pilot ? 404 : 403);
   assert.equal(await (await call('/webhooks/whatsapp?hub.mode=subscribe&hub.verify_token=mock-verify&hub.challenge=abc')).text(), 'abc');
   assert.equal((await inbound('a', text('Hola'), phone, false)).status, 403);
   assert.equal((await inbound('a', text('Hola'), '525550000009')).status, 200);
@@ -138,8 +140,25 @@ test('piloto con Express, Sheets y proveedores simulados', async t => {
     method: 'POST', headers: { ...panel, 'Content-Type': 'application/json' },
     body: JSON.stringify({ fecha: '11/12', cliente: 'Cliente', destino: 'Irapuato', hora: '10:00', operador: 'Ana' }),
   });
-  assert.equal((await newTrip.json()).ok, true);
-  assert.equal(outbound.at(-1).type, 'interactive');
+  const created = await newTrip.json();
+  assert.equal(created.ok, true);
+  if (pilot) {
+    assert.equal(created.avisoEnCola, true);
+    const mutate = body => call('/api/admin/viaje/actualizar', {
+      method: 'POST', headers: { ...panel, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    const original = { fecha: '11/12', cliente: 'Cliente', destino: 'Irapuato', hora: '10:00', operador: 'Ana', folio: tables.Viajes.at(-1)[7] };
+    const duplicate = [created.idx, '12/12', 'Otra', 'Otro', '12:00', 'Rafael', ''];
+    tables.Viajes.splice(2, 0, duplicate);
+    const cambios = { ...original, destino: 'León' };
+    assert.equal((await mutate({ idx: created.idx, original, cambios })).status, 200);
+    assert.equal(tables.Viajes[2][3], 'Otro');
+    assert.equal(tables.Viajes.at(-1)[3], 'León');
+    assert.equal((await mutate({ idx: created.idx, original: cambios, cancelar: true })).status, 200);
+    assert.equal(tables.Viajes.at(-1)[8], 'cancelado');
+  } else {
+    assert.equal(outbound.at(-1).type, 'interactive');
+  }
 
   await inbound('load-start', button('iniciar_carga'));
   for (const [i, value] of ['30/11', 'Patio', '120', '20'].entries()) await inbound('load-' + i, text(value));

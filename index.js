@@ -1487,12 +1487,21 @@ app.get('/api/admin', async (req, res) => {
 });
  
 app.post('/api/admin/viaje', async (req, res) => {
-  if (pilotOnly) return res.status(403).json({ ok: false, error: 'Asigna los viajes desde el panel principal.' });
-
   try {
-    const { fecha, cliente, destino, hora, operador } = req.body;
-    if (!fecha || !cliente || !destino) return res.json({ ok: false, error: 'Faltan campos' });
-    const idx = await saveViaje({ fecha, cliente, destino, hora: hora || 'Sin cita', operador: operador || '' });
+    const fields = ['fecha', 'cliente', 'destino', 'hora', 'operador'];
+    const [fecha, cliente, destino, hora, operador] = fields.map(name =>
+      typeof req.body?.[name] === 'string' ? req.body[name].trim() : '');
+    if (!fecha || !cliente || !destino || [fecha, cliente, destino, hora, operador].some(value => value.length > 150)) {
+      return res.status(400).json({ ok: false, error: 'Completa la fecha, el cliente y el destino con un máximo de 150 caracteres por campo.' });
+    }
+    if (pilotOnly && operador) {
+      const choices = Object.values(await getOperadores()).filter(op => op.nombre === operador);
+      if (choices.length !== 1 || !whatsapp.isLinked(choices[0].chatId)) {
+        return res.status(400).json({ ok: false, error: 'Selecciona un operador habilitado en WhatsApp.' });
+      }
+    }
+    const idx = await saveViaje({ fecha, cliente, destino, hora: hora || 'Sin cita', operador });
+    if (pilotOnly) return res.json({ ok: true, idx, avisoEnCola: !!operador });
     if (operador) {
       const ops = await getOperadores();
       const op  = Object.values(ops).find(o => o.nombre.toLowerCase() === operador.toLowerCase());
@@ -1513,13 +1522,12 @@ app.post('/api/admin/viaje/actualizar', async (req, res) => {
   try {
     const result = await serializar('viajes:numeracion', async () => {
       const rows = await getRows(SHEET_BOT, 'Viajes');
-      const matching = rows.map((row, index) => ({ row, index })).filter(({ row }) => String(row[0]) === String(idx));
-      if (matching.length !== 1) return { status: 409, error: 'El folio ya no identifica un viaje único.' };
-      const { row, index } = matching[0];
       const fields = ['fecha', 'cliente', 'destino', 'hora', 'operador', 'confirmado', 'folio'];
-      if (row[8] === 'cancelado' || fields.some((name, i) => String(row[i + 1] || '') !== String(original[name] || ''))) {
-        return { status: 409, error: 'El viaje cambió. Recarga antes de editarlo.' };
-      }
+      const matching = rows.map((row, index) => ({ row, index })).filter(({ row }) =>
+        String(row[0]) === String(idx) && row[8] !== 'cancelado' &&
+        fields.every((name, i) => String(row[i + 1] || '') === String(original[name] || '')));
+      if (matching.length !== 1) return { status: 409, error: 'El viaje cambió o hay dos registros idénticos. Recarga antes de editarlo.' };
+      const { row, index } = matching[0];
       if (cancelar === true) {
         await updateRow(SHEET_BOT, `Viajes!G${index + 1}:I${index + 1}`, ['si', row[7] || '', 'cancelado']);
         return { status: 200 };
@@ -1544,7 +1552,9 @@ app.post('/api/admin/viaje/actualizar', async (req, res) => {
 app.post('/api/admin/viaje/reintentar', async (req, res) => {
   if (!pilotOnly) return res.sendStatus(404);
   try {
-    const trips = (await getViajes()).filter(trip => String(trip.idx) === String(req.body?.idx));
+    const { idx, original } = req.body || {};
+    const trips = (await getViajes()).filter(trip => String(trip.idx) === String(idx) &&
+      ['fecha', 'cliente', 'destino', 'hora', 'operador', 'folio'].every(name => String(trip[name] || '') === String(original?.[name] || '')));
     if (trips.length !== 1 || !(await requestNoticeRetry(storage, trips[0]))) {
       return res.status(409).json({ ok: false, error: 'No hay un aviso fallido para reenviar.' });
     }

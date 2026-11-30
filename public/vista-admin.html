@@ -351,7 +351,7 @@
 
         <div class="form-card">
           <h3>➕ Nuevo viaje</h3>
-          <div class="desc">Al asignar operador se le notifica automáticamente por Telegram</div>
+          <div class="desc">Al asignar un operador, Regis prepara el aviso por el canal habilitado.</div>
           <div class="form-grid">
             <div class="form-group"><div class="form-lbl">Fecha</div><input class="form-input" id="f-fecha" placeholder="18/Jun"></div>
             <div class="form-group"><div class="form-lbl">Cliente</div><input class="form-input" id="f-cliente" placeholder="FEMSA"></div>
@@ -912,10 +912,10 @@ function renderViajes(){
         .flatMap(r => (r.fotos || '').split('|').filter(Boolean));
       const proofs = tripPhotoLinks(photos);
       const controls = DATA.cambiosViaje && !v.cancelado
-        ? `<button type="button" data-trip-action="edit" data-trip-id="${esc(v.idx)}">Editar</button>
-           <button type="button" data-trip-action="cancel" data-trip-id="${esc(v.idx)}">Cancelar viaje</button>` : '';
+        ? `<button type="button" data-trip-action="edit" data-trip-row="${DATA.viajes.indexOf(v)}">Editar</button>
+           <button type="button" data-trip-action="cancel" data-trip-row="${DATA.viajes.indexOf(v)}">Cancelar viaje</button>` : '';
       const retry = DATA.cambiosViaje && v.aviso?.status === 'failed'
-        ? `<button type="button" data-trip-action="retry" data-trip-id="${esc(v.idx)}">Reintentar aviso</button>` : '';
+        ? `<button type="button" data-trip-action="retry" data-trip-row="${DATA.viajes.indexOf(v)}">Reintentar aviso</button>` : '';
       return `<tr>
         <td class="cell-muted">#${esc(v.idx)}</td>
         <td>${esc(v.fecha)}</td>
@@ -952,7 +952,7 @@ async function changeTrip(path, payload) {
 document.getElementById('lista-viajes').addEventListener('click', async event => {
   const button = event.target.closest('[data-trip-action]');
   if (!button) return;
-  const trip = DATA.viajes.find(item => String(item.idx) === button.dataset.tripId);
+  const trip = DATA.viajes[Number(button.dataset.tripRow)];
   if (!trip) return;
   if (button.dataset.tripAction === 'edit') {
     editingTrip = trip;
@@ -966,7 +966,7 @@ document.getElementById('lista-viajes').addEventListener('click', async event =>
   button.disabled = true;
   try {
     if (button.dataset.tripAction === 'retry') {
-      await changeTrip('reintentar', { idx: trip.idx });
+      await changeTrip('reintentar', { idx: trip.idx, original: trip });
       toast('Reintento programado.', 'ok');
     } else if (confirm('¿Cancelar el viaje #' + trip.idx + ' y avisar al operador?')) {
       await changeTrip('actualizar', { idx: trip.idx, original: trip, cancelar: true });
@@ -1309,7 +1309,7 @@ document.getElementById('btn-guardar').addEventListener('click', async ()=>{
     });
     const data = await res.json();
     if (!data.ok) throw new Error(data.error);
-    toast(`✅ Viaje #${data.idx} guardado${operador ? ' · Notificando a ' + operador : ''}`, 'ok');
+    toast(`✅ Viaje #${data.idx} guardado${operador ? (data.avisoEnCola ? ' · Aviso en cola para ' : ' · Notificando a ') + operador : ''}`, 'ok');
     ['f-fecha','f-cliente','f-destino','f-hora','f-operador'].forEach(id=> document.getElementById(id).value = '');
     setTimeout(cargarDatos, 800);
   }catch(e){
