@@ -1,6 +1,6 @@
 'use strict';
 
-const { createHmac, timingSafeEqual, createHash } = require('node:crypto');
+const { createHmac, timingSafeEqual, createHash, randomUUID } = require('node:crypto');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 
@@ -15,7 +15,7 @@ function checked(response, operation) {
   return response;
 }
 
-function createWhatsApp(env, sendUpdate) {
+function createWhatsApp(env, sendUpdate, storage) {
   const links = JSON.parse(env.WHATSAPP_OPERATORS || '{}');
   const byChat = new Map();
   for (const [phone, chat] of Object.entries(links)) {
@@ -42,10 +42,10 @@ function createWhatsApp(env, sendUpdate) {
       signal: AbortSignal.timeout(15000),
     });
     if (!response.ok) {
-      const detail = await response.json().catch(() => ({}));
-      const code = Number(detail.error?.code) || 0;
-      const subcode = Number(detail.error?.error_subcode) || 0;
-      throw Object.assign(new Error('WhatsApp mensajes HTTP ' + response.status), { code: 'WA_' + response.status + '_' + code + '_' + subcode });
+      const data = await response.json().catch(() => ({}));
+      const code = Number(data.error?.code) || 0;
+      const subcode = Number(data.error?.error_subcode) || 0;
+      throw Object.assign(new Error('WhatsApp mensajes HTTP ' + response.status), { code: `WA_${response.status}_${code}_${subcode}` });
     }
   }
 
@@ -83,12 +83,14 @@ function createWhatsApp(env, sendUpdate) {
     const phone = active && byChat.get(String(chat));
     if (!phone) return false;
     const { id, destination, date, time, client } = trip;
-    if (Date.now() - (windows.get(phone) || 0) < 24 * 60 * 60 * 1000) {
+    const stamp = Math.max(windows.get(phone) || 0, await storage?.readState('window-' + phone) || 0);
+    if (Date.now() - stamp < 24 * 60 * 60 * 1000) {
       await sendText(phone, '🚛 Viaje #' + id + '\n📍 ' + destination + '\n📅 ' + date +
         '\n🕐 ' + time + '\n🏭 ' + client, { reply_markup: { inline_keyboard: [[
         { text: 'Confirmar viaje', callback_data: 'elegir_viaje_' + id },
       ]] } });
     } else {
+      if (env.WHATSAPP_TRIP_TEMPLATE === 'unused_in_operator_pilot' || (env.WHATSAPP_WABA_ID && !tripTemplateApproved)) return false;
       await send(phone, { type: 'template', template: {
         name: env.WHATSAPP_TRIP_TEMPLATE, language: { code: env.WHATSAPP_TEMPLATE_LOCALE || 'es_MX' },
         components: [
@@ -101,6 +103,36 @@ function createWhatsApp(env, sendUpdate) {
       } });
     }
     return true;
+  }
+
+  let tripTemplateApproved = false;
+  let templateStatus;
+  async function checkTripTemplate() {
+    if (!/^\d+$/.test(env.WHATSAPP_WABA_ID || '')) return;
+    const name = env.WHATSAPP_TRIP_TEMPLATE;
+    const language = env.WHATSAPP_TEMPLATE_LOCALE || 'es_MX';
+    const endpoint = base + env.WHATSAPP_WABA_ID + '/message_templates';
+    const query = new URLSearchParams({ name, fields: 'name,status,language,category' });
+    async function request(url, options = {}) {
+      const response = await fetch(url, { ...options, headers: { ...headers, 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(12000) });
+      const data = await response.json();
+      if (!response.ok) throw new Error('Meta plantillas HTTP ' + response.status + ' código ' + (Number(data.error?.code) || 0));
+      return data;
+    }
+    const templates = await request(endpoint + '?' + query);
+    const found = templates.data?.find(template => template.name === name && template.language === language);
+    const result = found || await request(endpoint, { method: 'POST', body: JSON.stringify({
+      name, language, category: 'UTILITY',
+      components: [
+        { type: 'BODY', text: 'Transportes Regis te asignó el viaje #{{1}}.\nDestino: {{2}}\nFecha: {{3}}\nHora: {{4}}\nCliente: {{5}}\nConfirma que recibiste la asignación.',
+          example: { body_text: [['42', 'León, Gto.', '02/12/2026', '08:00', 'Cliente de ejemplo']] } },
+        { type: 'BUTTONS', buttons: [{ type: 'QUICK_REPLY', text: 'Confirmar viaje' }] },
+      ],
+    }) });
+    tripTemplateApproved = result.status === 'APPROVED' && result.category === 'UTILITY';
+    const next = String(result.status || 'SIN_ESTADO').replace(/[^A-Z_]/g, '');
+    if (next !== templateStatus) console.log('Plantilla de aviso de viaje:', next);
+    templateStatus = next;
   }
 
   async function download(id) {
@@ -138,7 +170,10 @@ function createWhatsApp(env, sendUpdate) {
               if (!Object.hasOwn(links, phone) || !message.id) continue;
               const chat = String(links[phone]);
               const stamp = Math.min(Date.now(), Number(message.timestamp) * 1000);
-              if (Number.isFinite(stamp)) windows.set(phone, Math.max(windows.get(phone) || 0, stamp));
+              if (Number.isFinite(stamp) && stamp > (windows.get(phone) || 0)) {
+                windows.set(phone, stamp);
+                if (env.WHATSAPP_TRIP_NOTICES === 'true') await storage.writeState('window-' + phone, stamp);
+              }
               await sendUpdate(chat, phone, message);
             }
           }
@@ -150,7 +185,7 @@ function createWhatsApp(env, sendUpdate) {
       }
     });
   }
-  return { register, sendText, assignment, download, isLinked: chat => active && byChat.has(String(chat)) };
+  return { register, sendText, assignment, checkTripTemplate, download, isLinked: chat => active && byChat.has(String(chat)) };
 }
 
 function createStorage(root) {
@@ -161,6 +196,17 @@ function createStorage(root) {
     catch (error) { if (error.code === 'ENOENT') return false; throw error; }
   }
   return {
+    async readState(key) {
+      if (!root) return null;
+      try { return JSON.parse(await fs.readFile(file('events', digest('state:' + key)), 'utf8')); }
+      catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+    },
+    async writeState(key, value) {
+      const target = file('events', digest('state:' + key));
+      const temporary = target + '.' + randomUUID() + '.tmp';
+      await fs.writeFile(temporary, JSON.stringify(value), { mode: 0o600 });
+      await fs.rename(temporary, target);
+    },
     async ready() {
       if (!root) return;
       await Promise.all(['events', 'photos'].map(dir => fs.mkdir(path.resolve(root, dir), { recursive: true, mode: 0o700 })));

@@ -7,6 +7,7 @@ const path        = require('path');
 const { AsyncLocalStorage } = require('node:async_hooks');
 const { randomUUID } = require('node:crypto');
 const { createWhatsApp, createStorage, equal, isPng } = require('./channels');
+const { startTripNotices } = require('./trip-notices');
 const dashboard   = require('./dashboard');
 const vale        = require('./vale');
 const { importarExcel, detectarTipo, importarRendimientos, fDif, fRend } = require('./importarExcel');
@@ -129,7 +130,7 @@ const whatsapp = createWhatsApp(process.env, async (chat, phone, message) => {
     }));
   }
   return dispatch(chat, 'message', msg, key, phone);
-});
+}, storage);
 
 async function avisarWhatsApp(op, trip) {
   if (!whatsapp.isLinked(op.chatId)) return false;
@@ -1598,7 +1599,12 @@ storage.ready().then(() => app.listen(PORT, async () => {
   console.log(`🚛 Servidor en puerto ${PORT}`);
   console.log(`Administradores configurados: ${ADMIN_IDS.length}`);
   console.log(vale.disponible() ? `🔎 Lectura automática de vales: ACTIVA (${vale.proveedor()})` : '🔎 Lectura automática de vales: desactivada (falta ANTHROPIC_API_KEY o GEMINI_API_KEY)');
-  if (pilotOnly) return;
+  if (pilotOnly) {
+    if (process.env.WHATSAPP_TRIP_NOTICES === 'true') {
+      startTripNotices({ storage, getViajes, getOperadores, whatsapp });
+    }
+    return;
+  }
   try {
     if (ADMIN_IDS.length) dashboard.programar({ bot, chatIds: ADMIN_IDS, getSheets, spreadsheetId: SHEET_BOT, tab: DASH_TAB, panelUrl: panelUrl(), expr: DASH_CRON });
   } catch (e) { console.error('❌ No se pudo programar el resumen semanal:', e.message); }
