@@ -599,8 +599,7 @@
         <div class="card">
           <h3>Acceso</h3>
           <p style="color:var(--text-muted); line-height:1.6">
-            Este panel se conecta al bot vía <code>/api/admin</code> usando el token de la URL.<br>
-            Token actual: <strong id="tokenShown">—</strong><br>
+            Tu navegador solicita el usuario y la contraseña del panel.<br>
             Los datos se refrescan automáticamente cada 60 segundos.
           </p>
         </div>
@@ -613,7 +612,6 @@
 <div class="toast" id="toast"></div>
 
 <script>
-const TOKEN = new URLSearchParams(location.search).get('token') || '';
 let DATA = { operadores: [], viajes: [], gastos: [], marcador: [], caja: [], remisiones: [], diesel: [], cargas: [] };
 let charts = {};
 let pageViajes = 1, pageGastos = 1, pageCaja = 1, pageRem = 1, pageDiesel = 1, pageCargas = 1;
@@ -705,7 +703,7 @@ function fmtISO(iso){ const [y,m,d] = iso.split('-').map(Number); return `${d} $
 
 async function cargarSemanal(){
   try{
-    SEM = await fetchJSON(`/api/admin/semanal?token=${TOKEN}${semRef ? '&ref='+semRef : ''}`);
+    SEM = await fetchJSON(`/api/admin/semanal${semRef ? '?ref='+encodeURIComponent(semRef) : ''}`);
   }catch(e){ SEM = { error: e.message }; }
   renderSemanal();
 }
@@ -775,11 +773,11 @@ async function cargarDatos(){
   btn.classList.add('spinning');
   try{
     const [admin, caja, remisiones, diesel, cargas] = await Promise.all([
-      fetchJSON(`/api/admin?token=${TOKEN}`),
-      fetchJSON(`/api/admin/caja?token=${TOKEN}`).catch(()=>({caja:[],recibidas:0,pendientes:0})),
-      fetchJSON(`/api/admin/remisiones?token=${TOKEN}`).catch(()=>({remisiones:[]})),
-      fetchJSON(`/api/admin/diesel?token=${TOKEN}`).catch(()=>({diesel:[]})),
-      fetchJSON(`/api/admin/cargas?token=${TOKEN}`).catch(()=>({cargas:[]})),
+      fetchJSON(`/api/admin`),
+      fetchJSON(`/api/admin/caja`).catch(()=>({caja:[],recibidas:0,pendientes:0})),
+      fetchJSON(`/api/admin/remisiones`).catch(()=>({remisiones:[]})),
+      fetchJSON(`/api/admin/diesel`).catch(()=>({diesel:[]})),
+      fetchJSON(`/api/admin/cargas`).catch(()=>({cargas:[]})),
     ]);
     DATA = {
       operadores: admin.operadores||[], viajes: admin.viajes||[], gastos: admin.gastos||[], marcador: admin.marcador||[],
@@ -789,7 +787,6 @@ async function cargarDatos(){
       cargas: cargas.cargas||[]
     };
     document.getElementById('globalLoading').style.display = 'none';
-    document.getElementById('tokenShown').textContent = TOKEN || '(vacío)';
     renderDashboard();
     renderViajes();
     renderOperadores();
@@ -803,7 +800,7 @@ async function cargarDatos(){
     cargarSemanal();
   }catch(e){
     document.getElementById('globalLoading').innerHTML =
-      `<div style="color:var(--red); text-align:center;"><strong>⚠️ ${esc(e.message)}</strong><br><span style="color:var(--text-muted); font-size:14px;">Verifica que el token en la URL sea correcto.</span></div>`;
+      `<div style="color:var(--red); text-align:center;"><strong>⚠️ ${esc(e.message)}</strong><br><span style="color:var(--text-muted); font-size:14px;">Verifica tus credenciales y vuelve a cargar el panel.</span></div>`;
     document.getElementById('globalLoading').style.display = 'flex';
     toast('Error al cargar: ' + e.message, 'error');
   }finally{
@@ -1081,7 +1078,9 @@ function renderRemisiones(){
           </div>
           ${fotoBadge}
         </div>
-        <div class="rem-datos">${esc(r.datos) || '(sin datos de texto)'}</div>
+        <div class="rem-datos">${esc(r.datos) || '(sin datos de texto)'}
+          ${r.fotos ? r.fotos.split('|').map((id,i)=>`<a href="/api/admin/foto?id=${encodeURIComponent(id)}" target="_blank" rel="noopener" class="badge blue">Foto ${i+1}</a>`).join(' ') : ''}
+        </div>
       </div>`;
     }).join('');
 
@@ -1134,7 +1133,7 @@ function renderDiesel(){
         <td>${d.kmRecorridos.toLocaleString('es-MX')}</td>
         <td>${d.litros}</td>
         <td class="cell-strong">${esc(d.rendimiento)} km/lt</td>
-        <td>${d.foto ? d.foto.split('|').map((f,i)=>`<a href="/api/admin/foto?token=${encodeURIComponent(TOKEN)}&id=${encodeURIComponent(f)}" target="_blank" rel="noopener" class="badge blue" style="text-decoration:none; margin-right:4px">📷 ${i+1}</a>`).join('') : '<span class="cell-muted">—</span>'}</td>
+        <td>${d.foto ? d.foto.split('|').map((f,i)=>`<a href="/api/admin/foto?id=${encodeURIComponent(f)}" target="_blank" rel="noopener" class="badge blue" style="text-decoration:none; margin-right:4px">📷 ${i+1}</a>`).join('') : '<span class="cell-muted">—</span>'}</td>
       </tr>`).join('');
 
   renderPagination('pagDiesel', rows.length, pageDiesel, p=>{ pageDiesel=p; renderDiesel(); });
@@ -1218,7 +1217,7 @@ document.getElementById('btn-guardar').addEventListener('click', async ()=>{
   const btn = document.getElementById('btn-guardar');
   btn.disabled = true; btn.textContent = 'Guardando...';
   try{
-    const res = await fetch(`/api/admin/viaje?token=${TOKEN}`, {
+    const res = await fetch(`/api/admin/viaje`, {
       method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify({ fecha, cliente, destino, hora, operador })
     });
