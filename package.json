@@ -1,10 +1,11 @@
 {
   "name": "bot-transportes-regis",
   "version": "1.0.0",
-  "description": "Bot de Telegram para Transportes Regis",
+  "description": "Bot de Telegram y WhatsApp para Transportes Regis",
   "main": "index.js",
   "scripts": {
-    "start": "node index.js"
+    "start": "node index.js",
+    "test": "node --test regis.test.cjs"
   },
   "dependencies": {
     "exceljs": "^4.4.0",

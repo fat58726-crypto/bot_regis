@@ -78,8 +78,21 @@ function normalizar(o) {
   return r;
 }
 
+async function solicitarLectura(url, options) {
+  for (let intento = 0; ; intento++) {
+    const res = await fetch(url, { ...options, signal: AbortSignal.timeout(8000) });
+    if (intento || ![429, 502, 503, 504].includes(res.status)) return res;
+    await res.body?.cancel();
+    await new Promise(resolve => setTimeout(resolve, 500));
+  }
+}
+
+function errorLectura(proveedor, status) {
+  return Object.assign(new Error(`${proveedor} respondió ${status}`), { status });
+}
+
 async function leerConClaude(buffer, mediaType) {
-  const res = await fetch(API, {
+  const res = await solicitarLectura(API, {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-api-key': process.env.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01' },
     body: JSON.stringify({
@@ -90,7 +103,7 @@ async function leerConClaude(buffer, mediaType) {
       ] }],
     }),
   });
-  if (!res.ok) throw new Error(`Claude respondió ${res.status}: ${(await res.text()).slice(0, 160)}`);
+  if (!res.ok) throw errorLectura('Claude', res.status);
   const j = await res.json();
   return (j.content || []).filter(b => b.type === 'text').map(b => b.text).join('');
 }
@@ -106,13 +119,13 @@ async function leerConGemini(buffer, mediaType) {
   });
   let ultimoError = null;
   for (const m of modelosGemini()) {                      // si el primer modelo no existe (404), prueba el siguiente
-    const res = await fetch(GEMINI_API(m), {
+    const res = await solicitarLectura(GEMINI_API(m), {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-goog-api-key': process.env.GEMINI_API_KEY },
       body: cuerpo,
     });
     if (res.status === 404) { ultimoError = new Error(`Gemini: el modelo ${m} no existe para tu llave (404)`); continue; }
-    if (!res.ok) throw new Error(`Gemini respondió ${res.status}: ${(await res.text()).slice(0, 160)}`);
+    if (!res.ok) throw errorLectura('Gemini', res.status);
     const j = await res.json();
     const partes = (j.candidates && j.candidates[0] && j.candidates[0].content && j.candidates[0].content.parts) || [];
     const txt = partes.filter(p => p.text && !p.thought).map(p => p.text).join('');

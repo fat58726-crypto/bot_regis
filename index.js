@@ -4,6 +4,9 @@ const TelegramBot = require('node-telegram-bot-api');
 const { google }  = require('googleapis');
 const express     = require('express');
 const path        = require('path');
+const { AsyncLocalStorage } = require('node:async_hooks');
+const { randomUUID } = require('node:crypto');
+const { createWhatsApp, createStorage, equal, isPng } = require('./channels');
 const dashboard   = require('./dashboard');
 const vale        = require('./vale');
 const { importarExcel, detectarTipo, importarRendimientos, fDif, fRend } = require('./importarExcel');
@@ -17,22 +20,173 @@ const ADMIN_IDS = (process.env.ADMIN_TELEGRAM_IDS || process.env.ADMIN_TELEGRAM_
   .map(s => s.trim().replace(/[^0-9]/g, ''))
   .filter(s => s.length > 0);
  
-const SHEET_BOT    = '1i7uciYXLNuZ-DPxE8H0TAQyuegqVzegE751tUNhi7Qc';
+const SHEET_BOT    = process.env.BOT_SHEET_ID || '1i7uciYXLNuZ-DPxE8H0TAQyuegqVzegE751tUNhi7Qc';
 const SHEET_DIESEL = process.env.DIESEL_SHEET_ID || '1tEmPW1BGE7MgMXD5iOsLwq8G46GxKkT8sRuqBkdFUOk';   // Google Sheet con las hojas ECO#NN
 
 // Dashboard semanal: pestaña del Sheet donde se carga el Excel (variables opcionales en Railway)
 const DASH_TAB  = process.env.DASHBOARD_TAB  || 'BASE_EXCEL';
 const DASH_CRON = process.env.DASHBOARD_CRON || '0 9 * * 6';          // sábados 9:00 am (hora CDMX)
-const DASH_TOKEN = () => process.env.DASHBOARD_TOKEN || 'regis2024';
-const panelUrl  = () => WEBHOOK_URL ? `${WEBHOOK_URL}/dashboard?token=${DASH_TOKEN()}#semanal` : '';
- 
-const bot = new TelegramBot(TOKEN, { webHook: false });
+const TELEGRAM_SECRET = process.env.TELEGRAM_WEBHOOK_SECRET;
+if (!/^[A-Za-z0-9_-]{24,256}$/.test(TELEGRAM_SECRET || '')) {
+  throw new Error('Configura TELEGRAM_WEBHOOK_SECRET antes del despliegue');
+}
+if (process.env.NODE_ENV === 'production' && !process.env.BOT_DATA_DIR) {
+  throw new Error('Configura BOT_DATA_DIR en el volumen persistente');
+}
+const panelUrl = () => WEBHOOK_URL ? new URL('/dashboard#semanal', WEBHOOK_URL).href : '';
+const users = JSON.parse(process.env.DASHBOARD_USERS || '{}');
+if (!users || Array.isArray(users) || Object.entries(users).length === 0 ||
+    Object.entries(users).some(([name, password]) => !/^[a-zA-Z0-9_.-]+$/.test(name) || typeof password !== 'string' || password.length < 16)) {
+  throw new Error('Configura cuentas individuales en DASHBOARD_USERS');
+}
+const telegram = new TelegramBot(TOKEN, { webHook: false });
 const app = express();
-app.use(express.json());
-app.use(express.static(path.join(__dirname, 'public')));
+const storage = createStorage(process.env.BOT_DATA_DIR);
+const incoming = new AsyncLocalStorage();
+const handlers = new Map();
+const commands = [];
+
+function on(type, handler) { handlers.set(type, handler); }
+function onText(pattern, handler) {
+  commands.push([new RegExp(`^(?:${pattern.source})(?=\\s|$)`), handler]);
+}
+function logDelivery(promise) {
+  return promise.catch(error => console.error('No se pudo entregar mensaje:', error.code || error.name));
+}
+
+const bot = {
+  sendMessage(chat, text, options) {
+    const context = incoming.getStore();
+    const request = context?.phone && context.chat === String(chat)
+      ? whatsapp.sendText(context.phone, text, options)
+      : telegram.sendMessage(chat, text, options);
+    return logDelivery(request);
+  },
+  sendPhoto(chat, id, options) {
+    const request = id.startsWith('regis_')
+      ? storage.readPhoto(id).then(data => telegram.sendPhoto(chat, data, options,
+        { filename: isPng(data) ? 'foto.png' : 'foto.jpg', contentType: isPng(data) ? 'image/png' : 'image/jpeg' }))
+      : telegram.sendPhoto(chat, id, options);
+    return logDelivery(request);
+  },
+  getFileLink: (...args) => telegram.getFileLink(...args),
+  answerCallbackQuery: id => id ? telegram.answerCallbackQuery(id) : Promise.resolve(),
+  on: (...args) => telegram.on(...args),
+};
+
+async function dispatch(chat, event, data, key, phone) {
+  return serializar(String(chat), () => incoming.run({ chat: String(chat), phone }, () =>
+    storage.once(key, async () => {
+      if (event === 'message' && data.text?.startsWith('/')) {
+        const command = commands.find(([pattern]) => pattern.test(data.text));
+        if (command) await command[1](data, data.text.match(command[0]));
+        return;
+      }
+      if (event === 'photo' && phone) {
+        const id = await storage.savePhoto(key, () => whatsapp.download(data.mediaId));
+        data.photo = [{ file_id: id }];
+      }
+      await handlers.get(event)?.(data);
+    })));
+}
+
+const whatsapp = createWhatsApp(process.env, async (chat, phone, message) => {
+  if (isAdmin(chat) || !(await getOperadores())[chat]) return;
+  const msg = { chat: { id: chat } };
+  const key = 'whatsapp:' + message.id;
+  const choice = message.interactive?.button_reply?.id || message.interactive?.list_reply?.id || message.button?.payload;
+  if (choice) {
+    if (!/^(cancelar|confirmar_viaje|elegir_viaje_\d+|iniciar_gastos|gastos_ok|gastos_repetir|iniciar_carga|carga_ok|carga_repetir|op_diesel|dv_hoy|dv_ok|dv_repetir)$/.test(choice)) return;
+    return dispatch(chat, 'callback_query', { message: msg, data: choice }, key, phone);
+  }
+  if (message.type === 'image') {
+    msg.mediaId = message.image.id;
+    return dispatch(chat, 'photo', msg, key, phone);
+  }
+  if (message.type !== 'text') return;
+  msg.text = message.text.body;
+  if (msg.text.startsWith('/')) return;
+  if (/^(hola|menú|menu)$/i.test(msg.text.trim())) {
+    return serializar(chat, () => storage.once(key, async () => {
+      const state = await getEstado(chat);
+      const resume = {
+        gastos: P_GASTOS[state.paso]?.pregunta,
+        carga: P_CARGA[state.paso]?.pregunta,
+        esperando_remision: 'Envía fotos o números de la remisión y escribe listo para guardarla.',
+        gastos_revision: 'Toca Guardar para registrar tus gastos.',
+        carga_revision: 'Toca Guardar para registrar la carga.',
+      };
+      const menu = state.estado === 'gastos_revision' ? MENU_CONFIRM_GASTOS
+        : state.estado === 'carga_revision' ? MENU_CONFIRM_CARGA
+        : state.estado === 'dv' && state.fase === 'revision' ? MENU_CONFIRM_DV
+        : state.estado ? BTN_CANCELAR : MENU_OP;
+      if (state.estado === 'dv' && state.fase === 'preguntas') {
+        return incoming.run({ chat, phone }, () => avanzarVale(chat, state));
+      }
+      await whatsapp.sendText(phone, resume[state.estado] ||
+        (state.estado === 'dv' ? 'Continúa con tu reporte de diésel.' : '¿Qué necesitas?'), menu);
+    }));
+  }
+  return dispatch(chat, 'message', msg, key, phone);
+});
+
+async function avisarWhatsApp(op, trip) {
+  if (!whatsapp.isLinked(op.chatId)) return false;
+  try {
+    await whatsapp.assignment(op.chatId, trip);
+  } catch (error) {
+    console.error('Aviso de viaje WhatsApp:', error.code || error.name);
+    notificarAdmins('⚠️ Viaje #' + trip.id + ' guardado. No se pudo enviar el aviso de WhatsApp al operador.');
+  }
+  return true;
+}
+
+app.use(express.json({ verify(req, _res, bytes) {
+  if (req.path === '/webhooks/whatsapp') req.whatsAppBody = bytes;
+} }));
 app.get('/', (_req, res) => res.send('🚛 Bot Transportes Regis activo'));
-app.post(`/bot${TOKEN}`, (req, res) => { bot.processUpdate(req.body); res.sendStatus(200); });
- 
+app.get('/health', (_req, res) => res.send('ok'));
+whatsapp.register(app);
+app.post('/webhooks/telegram', async (req, res) => {
+  if (!equal(req.get('x-telegram-bot-api-secret-token'), TELEGRAM_SECRET)) return res.sendStatus(403);
+  const update = req.body;
+  const msg = update.callback_query?.message || update.message;
+  if (!msg || msg.chat?.type !== 'private') return res.sendStatus(200);
+  const chat = String(msg.chat.id);
+  const key = 'telegram:' + update.update_id;
+  try {
+    if (whatsapp.isLinked(chat) && process.env.WHATSAPP_ONLY === 'true') {
+      await serializar(chat, () => storage.once(key, () => bot.sendMessage(chat, 'Usa el chat de WhatsApp de Transportes Regis para continuar.')));
+    } else if (update.callback_query) {
+      await dispatch(chat, 'callback_query', update.callback_query, key);
+    } else {
+      await dispatch(chat, msg.photo ? 'photo' : msg.document ? 'document' : 'message', msg, key);
+    }
+    res.sendStatus(200);
+  } catch (error) {
+    console.error('Webhook Telegram:', error.code || error.name);
+    res.sendStatus(503);
+  }
+});
+
+app.use(['/dashboard', '/vista-admin.html', '/api/admin'], (req, res, next) => {
+  res.set('Cache-Control', 'private, no-store');
+  res.set('Referrer-Policy', 'no-referrer');
+  const match = /^Basic ([A-Za-z0-9+/=]+)$/i.exec(req.get('authorization') || '');
+  const credentials = match ? Buffer.from(match[1], 'base64').toString('utf8') : '';
+  const separator = credentials.indexOf(':');
+  const user = credentials.slice(0, separator);
+  const password = credentials.slice(separator + 1);
+  if (separator < 1 || !Object.hasOwn(users, user) || typeof users[user] !== 'string' ||
+      users[user].length < 16 || !equal(users[user], password)) {
+    return res.set('WWW-Authenticate', 'Basic realm="Transportes Regis", charset="UTF-8"').sendStatus(401);
+  }
+  if (req.method === 'POST' && (!req.is('application/json') ||
+      (req.get('origin') && req.get('origin') !== (WEBHOOK_URL ? new URL(WEBHOOK_URL).origin : undefined)))) return res.sendStatus(403);
+  next();
+});
+app.use(express.static(path.join(__dirname, 'public')));
+
 // ── GOOGLE SHEETS ─────────────────────────────────────────
 let _sheets = null;
 function getSheets() {
@@ -44,28 +198,28 @@ function getSheets() {
 }
  
 async function getRows(sheetId, tab) {
-  const res = await getSheets().spreadsheets.values.get({ spreadsheetId: sheetId, range: `${tab}!A1:Z2000` });
+  const res = await getSheets().spreadsheets.values.get({ spreadsheetId: sheetId, range: `${tab}!A:Z` });
   return res.data.values || [];
 }
  
 async function appendRow(sheetId, tab, values) {
   await getSheets().spreadsheets.values.append({
     spreadsheetId: sheetId, range: `${tab}!A1`,
-    valueInputOption: 'USER_ENTERED', resource: { values: [values] }
+    valueInputOption: 'RAW', resource: { values: [values] }
   });
 }
  
 async function updateCell(sheetId, range, value) {
   await getSheets().spreadsheets.values.update({
     spreadsheetId: sheetId, range,
-    valueInputOption: 'USER_ENTERED', resource: { values: [[value]] }
+    valueInputOption: 'RAW', resource: { values: [[value]] }
   });
 }
  
-async function updateRow(sheetId, range, values) {
+async function updateRow(sheetId, range, values, valueInputOption = 'RAW') {
   await getSheets().spreadsheets.values.update({
     spreadsheetId: sheetId, range,
-    valueInputOption: 'USER_ENTERED', resource: { values: [values] }
+    valueInputOption, resource: { values: [values] }
   });
 }
  
@@ -76,7 +230,7 @@ async function getEstado(chatId) {
     const row  = rows.find(r => r[0] === String(chatId));
     if (!row || !row[1]) return { estado: null };
     return JSON.parse(row[1]);
-  } catch (e) { return { estado: null }; }
+  } catch (e) { throw new Error('No se pudo leer el borrador', { cause: e }); }
 }
  
 async function setEstado(chatId, obj) {
@@ -90,7 +244,7 @@ async function setEstado(chatId, obj) {
       if (rows.length === 0) await appendRow(SHEET_BOT, 'Estado', ['chatId', 'estado_json']);
       await appendRow(SHEET_BOT, 'Estado', [String(chatId), json]);
     }
-  } catch (e) { console.error('Error guardando estado:', e.message); }
+  } catch (e) { throw new Error('No se pudo guardar el borrador', { cause: e }); }
 }
  
 async function clearEstado(chatId) {
@@ -210,14 +364,20 @@ async function getViajes() {
   const rows = await getRows(SHEET_BOT, 'Viajes');
   return rows
     .filter(r => r[0] && r[0] !== 'idx')
-    .map(r => ({ idx: r[0], fecha: r[1], cliente: r[2], destino: r[3], hora: r[4], operador: r[5]||'', confirmado: r[6]||'' }));
+    .map(r => ({ idx: r[0], fecha: r[1], cliente: r[2], destino: r[3], hora: r[4], operador: r[5]||'', confirmado: r[6]||'', folio: r[7]||'' }));
 }
  
-async function saveViaje(v) {
+function saveViaje(v) {
+  return serializar('viajes:numeracion', () => guardarViaje(v));
+}
+
+async function guardarViaje(v) {
   const rows = await getRows(SHEET_BOT, 'Viajes');
   if (rows.length === 0) await appendRow(SHEET_BOT, 'Viajes', ['idx','fecha','cliente','destino','hora','operador','confirmado']);
-  const idx = rows.filter(r => r[0] !== 'idx').length + 1;
-  await appendRow(SHEET_BOT, 'Viajes', [idx, v.fecha, v.cliente, v.destino, v.hora, v.operador||'', '']);
+  const anterior = v.folio && rows.find(row => row[7] === v.folio);
+  if (anterior) return Number(anterior[0]);
+  const idx = rows.reduce((max, row) => Math.max(max, Number(row[0]) || 0), 0) + 1;
+  await appendConFolio(SHEET_BOT, 'Viajes', 7, v.folio || randomUUID(), [idx, v.fecha, v.cliente, v.destino, v.hora, v.operador||'', '']);
   return idx;
 }
  
@@ -261,18 +421,39 @@ async function resetViajesConfirmados() {
   return toDelete.length;
 }
  
-async function guardarRemision(op, viaje, archivos) {
-  try {
-    const rows = await getRows(SHEET_BOT, 'Remisiones');
-    if (rows.length === 0) {
-      await appendRow(SHEET_BOT, 'Remisiones', ['Fecha','Operador','Tracto','Cliente','Destino','Fecha Viaje','Datos Remision','Tiene Fotos']);
-    }
-    const fecha = new Date().toLocaleDateString('es-MX');
-    const textosRemision = archivos.filter(a => a.tipo === 'texto').map(a => a.texto).join(' | ');
-    const tieneFotos = archivos.some(a => a.tipo === 'foto') ? 'Sí' : 'No';
-    await appendRow(SHEET_BOT, 'Remisiones', [fecha, op.nombre, op.tracto, viaje.cliente || '', viaje.destino || '', viaje.fecha || '', textosRemision || '(solo fotos)', tieneFotos]);
-  } catch(e) { console.error('Error guardando remisión:', e.message); }
+async function folioBorrador(chatId, state) {
+  if (state.folio) return state.folio;
+  const folio = randomUUID();
+  await setEstado(chatId, { ...state, folio });
+  return folio;
 }
+
+async function appendConFolio(sheet, tab, col, folio, values) {
+  if (values.length !== col) throw new Error('Columna de folio incorrecta');
+  const rows = await getRows(sheet, tab);
+  if (rows.some(row => row[col] === folio)) return;
+  if (rows[0]?.[col] !== 'Folio') {
+    const letter = String.fromCharCode(65 + col);
+    await updateCell(sheet, tab + '!' + letter + '1', 'Folio');
+  }
+  await appendRow(sheet, tab, [...values, folio]);
+}
+
+async function guardarRemision(op, viaje, archivos) {
+  const rows = await getRows(SHEET_BOT, 'Remisiones');
+  if (rows.length === 0) {
+    await appendRow(SHEET_BOT, 'Remisiones', ['Fecha','Operador','Tracto','Cliente','Destino','Fecha Viaje','Datos Remision','Tiene Fotos','Fotos','Folio']);
+  } else if (rows[0][8] !== 'Fotos') {
+    await updateCell(SHEET_BOT, 'Remisiones!I1', 'Fotos');
+  }
+  const fotos = archivos.filter(a => a.tipo === 'foto').map(a => a.fileId);
+  const texto = archivos.filter(a => a.tipo === 'texto').map(a => a.texto).join(' | ');
+  await appendConFolio(SHEET_BOT, 'Remisiones', 9, 'viaje-' + (viaje.folio || [viaje.idx, viaje.fecha, op.chatId, viaje.cliente, viaje.destino].join(':')), [
+    hoyISO(), op.nombre, op.tracto, viaje.cliente || '', viaje.destino || '',
+    viaje.fecha || '', texto || '(solo fotos)', fotos.length ? 'Sí' : 'No', fotos.join('|'),
+  ]);
+}
+
  
 function resumenGastos(d, anticipo, total, diferencia) {
   return `📋 *Revisa tus gastos:*\n\n` +
@@ -288,7 +469,7 @@ function resumenGastos(d, anticipo, total, diferencia) {
 //   COMANDOS
 // ═══════════════════════════════════════════════════════════
  
-bot.onText(/\/start/, async (msg) => {
+onText(/\/start/, async (msg) => {
   const chatId = msg.chat.id;
   await clearEstado(chatId);
   if (isAdmin(chatId)) return bot.sendMessage(chatId, `👋 *Bienvenido Admin!*\n\n¿Qué quieres hacer?`, { parse_mode:'Markdown', ...MENU_ADMIN });
@@ -301,7 +482,7 @@ bot.onText(/\/start/, async (msg) => {
   }
 });
  
-bot.onText(/\/reset/, async (msg) => {
+onText(/\/reset/, async (msg) => {
   const chatId = msg.chat.id;
   await clearEstado(chatId);
   if (isAdmin(chatId)) return bot.sendMessage(chatId, '🔄 Reiniciado.', MENU_ADMIN);
@@ -310,12 +491,12 @@ bot.onText(/\/reset/, async (msg) => {
   bot.sendMessage(chatId, '🔄 Listo.', op ? { parse_mode:'Markdown', ...MENU_OP } : {});
 });
  
-bot.onText(/\/miadmin/, (msg) => {
+onText(/\/miadmin/, (msg) => {
   const chatId = msg.chat.id;
   bot.sendMessage(chatId, `🔎 Tu ID: \`${chatId}\`\nAdmin: *${isAdmin(chatId)?'SÍ ✅':'NO ❌'}*`, { parse_mode:'Markdown' });
 });
  
-bot.onText(/\/registrar (.+)/, async (msg, match) => {
+onText(/\/registrar (.+)/, async (msg, match) => {
   const chatId = msg.chat.id;
   if (isAdmin(chatId)) return bot.sendMessage(chatId, '⚠️ Eres admin, no necesitas registrarte.', MENU_ADMIN);
   const parts = match[1].trim().split(' ');
@@ -327,7 +508,7 @@ bot.onText(/\/registrar (.+)/, async (msg, match) => {
   } catch(e) { bot.sendMessage(chatId, '❌ Error al registrar. Intenta de nuevo.'); }
 });
  
-bot.onText(/\/asignar (\d+) (.+)/, async (msg, match) => {
+onText(/\/asignar (\d+) (.+)/, async (msg, match) => {
   const chatId = msg.chat.id;
   if (!isAdmin(chatId)) return;
   const idx    = match[1];
@@ -342,7 +523,7 @@ bot.onText(/\/asignar (\d+) (.+)/, async (msg, match) => {
     const op    = Object.values(ops).find(o => o.nombre.toLowerCase() === nombre.toLowerCase());
     bot.sendMessage(chatId, `✅ Viaje #${idx} asignado a *${nombre}*`, { parse_mode:'Markdown', ...MENU_ADMIN });
     notificarAdmins(`📋 Viaje #${idx} asignado a *${nombre}*\n📍 ${viaje[3]} | 📅 ${viaje[1]}`, { parse_mode:'Markdown' });
-    if (op) {
+    if (op && !(await avisarWhatsApp(op, { id: idx, destination: viaje[3], date: viaje[1], time: viaje[4] || 'Por confirmar', client: viaje[2] }))) {
       bot.sendMessage(op.chatId,
         `🚛 *¡Tienes un nuevo viaje!*\n\n📍 *Destino:* ${viaje[3]}\n📅 *Fecha:* ${viaje[1]}\n🕐 *Hora:* ${viaje[4]||'Por confirmar'}\n🏭 *Cliente:* ${viaje[2]}\n\n¿Puedes confirmarlo?`,
         { parse_mode:'Markdown', ...MENU_OP });
@@ -353,7 +534,7 @@ bot.onText(/\/asignar (\d+) (.+)/, async (msg, match) => {
   }
 });
  
-bot.onText(/\/borrar (\d+)/, async (msg, match) => {
+onText(/\/borrar (\d+)/, async (msg, match) => {
   const chatId = msg.chat.id;
   if (!isAdmin(chatId)) return;
   try {
@@ -366,7 +547,7 @@ bot.onText(/\/borrar (\d+)/, async (msg, match) => {
   } catch(e) { bot.sendMessage(chatId, '❌ Error al borrar.'); }
 });
  
-bot.onText(/\/resetviajes/, async (msg) => {
+onText(/\/resetviajes/, async (msg) => {
   const chatId = msg.chat.id;
   if (!isAdmin(chatId)) return;
   try {
@@ -385,12 +566,16 @@ bot.onText(/\/resetviajes/, async (msg) => {
 // ═══════════════════════════════════════════════════════════
 //   CALLBACKS
 // ═══════════════════════════════════════════════════════════
-bot.on('callback_query', async (query) => {
+on('callback_query', async (query) => {
   const chatId = query.message.chat.id;
   const data   = query.data;
   bot.answerCallbackQuery(query.id).catch(()=>{});
  
   try {
+    if (incoming.getStore()?.phone && /^(confirmar_viaje|elegir_viaje_|iniciar_gastos|iniciar_carga|op_diesel)/.test(data)) {
+      const state = await getEstado(chatId);
+      if (state.estado) return bot.sendMessage(chatId, 'Tienes un reporte en curso. Escribe menú para retomarlo o toca Cancelar.', BTN_CANCELAR);
+    }
     if (data === 'cancelar') {
       await clearEstado(chatId);
       return isAdmin(chatId)
@@ -412,9 +597,10 @@ bot.on('callback_query', async (query) => {
       if (misViajes.length === 1) {
         const miViaje = misViajes[0];
         const rowIdx  = await getViajeRowIdx(miViaje.idx);
-        if (rowIdx >= 0) await updateCell(SHEET_BOT, `Viajes!G${rowIdx+1}`, 'si');
-        notificarAdmins(`✅ *${op.nombre}* confirmó su viaje\n📍 ${miViaje.destino} — ${miViaje.fecha}\n🏭 ${miViaje.cliente}`, { parse_mode:'Markdown' });
+        if (rowIdx < 0) throw new Error('Viaje no encontrado');
         await setEstado(chatId, { estado: 'esperando_remision', viaje: miViaje, operador: op, archivos: [] });
+        await updateCell(SHEET_BOT, `Viajes!G${rowIdx+1}`, 'si');
+        notificarAdmins(`✅ *${op.nombre}* confirmó su viaje\n📍 ${miViaje.destino} — ${miViaje.fecha}\n🏭 ${miViaje.cliente}`, { parse_mode:'Markdown' });
         bot.sendMessage(chatId,
           `✅ ¡Viaje confirmado!\n\n📍 *${miViaje.destino}*\n📅 ${miViaje.fecha}\n\n📋 Ahora envíame tu *remisión y caja* (fotos o números).\nCuando termines escribe *listo*`,
           { parse_mode:'Markdown' });
@@ -438,12 +624,14 @@ bot.on('callback_query', async (query) => {
       if (!op) return bot.sendMessage(chatId, '❌ No estás registrado.');
       const idxElegido = data.replace('elegir_viaje_', '');
       const viajes     = await getViajes();
-      const miViaje    = viajes.find(v => String(v.idx) === String(idxElegido));
+      const miViaje    = viajes.find(v => String(v.idx) === idxElegido &&
+        v.confirmado !== 'si' && v.operador.trim().toLowerCase() === op.nombre.trim().toLowerCase());
       if (!miViaje) return bot.sendMessage(chatId, '❌ No se encontró ese viaje.', MENU_OP);
       const rowIdx = await getViajeRowIdx(miViaje.idx);
-      if (rowIdx >= 0) await updateCell(SHEET_BOT, `Viajes!G${rowIdx+1}`, 'si');
-      notificarAdmins(`✅ *${op.nombre}* confirmó su viaje\n📍 ${miViaje.destino} — ${miViaje.fecha}\n🏭 ${miViaje.cliente}`, { parse_mode:'Markdown' });
+      if (rowIdx < 0) throw new Error('Viaje no encontrado');
       await setEstado(chatId, { estado: 'esperando_remision', viaje: miViaje, operador: op, archivos: [] });
+      await updateCell(SHEET_BOT, `Viajes!G${rowIdx+1}`, 'si');
+      notificarAdmins(`✅ *${op.nombre}* confirmó su viaje\n📍 ${miViaje.destino} — ${miViaje.fecha}\n🏭 ${miViaje.cliente}`, { parse_mode:'Markdown' });
       bot.sendMessage(chatId,
         `✅ ¡Viaje confirmado!\n\n📍 *${miViaje.destino}*\n📅 ${miViaje.fecha}\n\n📋 Ahora envíame tu *remisión y caja* (fotos o números).\nCuando termines escribe *listo*`,
         { parse_mode:'Markdown' });
@@ -474,14 +662,15 @@ bot.on('callback_query', async (query) => {
       const ops = await getOperadores();
       const op  = ops[String(chatId)];
       const d   = st.datos;
-      await clearEstado(chatId);
       const total      = ['comida','aguas','casetas','pension','federales','otros'].reduce((s,k) => s+toNum(d[k]), 0);
       const anticipo   = toNum(d.anticipo);
       const diferencia = anticipo - total;
+      const folio = await folioBorrador(chatId, st);
       const rows = await getRows(SHEET_BOT, 'Gastos');
       if (rows.length === 0) await appendRow(SHEET_BOT, 'Gastos', ['Fecha','Operador','Tracto','Cliente','Destino','Días','Anticipo','Comida','Aguas','Casetas','Pensión','Federales','Otros','Descripción Otros','Total','Diferencia']);
-      await appendRow(SHEET_BOT, 'Gastos', [d.fecha_viaje, op.nombre, op.tracto, d.cliente, d.destino, d.dias, anticipo, toNum(d.comida), toNum(d.aguas), toNum(d.casetas), toNum(d.pension), toNum(d.federales), toNum(d.otros), d.desc_otros, total, diferencia]);
-      bot.sendMessage(chatId, `${diferencia>=0?'✅':'🔴'} *Gastos guardados correctamente* 👍`, { parse_mode:'Markdown', ...MENU_OP });
+      await appendConFolio(SHEET_BOT, 'Gastos', 16, folio, [d.fecha_viaje, op.nombre, op.tracto, d.cliente, d.destino, d.dias, anticipo, toNum(d.comida), toNum(d.aguas), toNum(d.casetas), toNum(d.pension), toNum(d.federales), toNum(d.otros), d.desc_otros, total, diferencia]);
+      await clearEstado(chatId);
+      bot.sendMessage(chatId, `${diferencia>=0?'✅':'🔴'} *Gastos guardados.* Folio ${folio}`, { parse_mode:'Markdown', ...MENU_OP });
       notificarAdmins(`💰 *Gastos de ${op.nombre}*\n📅 ${d.fecha_viaje} | 📍 ${d.destino} | 🏭 ${d.cliente} | ${d.dias} día(s)\nAnticipo: $${anticipo} | Total: $${total.toFixed(2)}\n${diferencia>=0?'✅':'🔴'} Diferencia: $${diferencia.toFixed(2)}\n📝 Otros: ${d.desc_otros}`, { parse_mode:'Markdown' });
       if (diferencia < 0) notificarAdmins(`⚠️ *ALERTA* ${op.nombre} gastó $${Math.abs(diferencia).toFixed(2)} más del anticipo.`, { parse_mode:'Markdown' });
       return;
@@ -499,12 +688,13 @@ bot.on('callback_query', async (query) => {
       const ops = await getOperadores();
       const op  = ops[String(chatId)];
       const d   = st.datos;
-      await clearEstado(chatId);
+      const folio = await folioBorrador(chatId, st);
       const total = toNum(d.comida) + toNum(d.aguas);
       const rowsCarga = await getRows(SHEET_BOT, 'Cargas');
       if (rowsCarga.length === 0) await appendRow(SHEET_BOT, 'Cargas', ['Fecha','Operador','Tracto','Lugar','Comida','Aguas']);
-      await appendRow(SHEET_BOT, 'Cargas', [d.fecha_carga, op.nombre, op.tracto, d.lugar, toNum(d.comida), toNum(d.aguas)]);
-      bot.sendMessage(chatId, `✅ *Carga registrada correctamente* 👍`, { parse_mode:'Markdown', ...MENU_OP });
+      await appendConFolio(SHEET_BOT, 'Cargas', 6, folio, [d.fecha_carga, op.nombre, op.tracto, d.lugar, toNum(d.comida), toNum(d.aguas)]);
+      await clearEstado(chatId);
+      bot.sendMessage(chatId, `✅ *Carga registrada.* Folio ${folio}`, { parse_mode:'Markdown', ...MENU_OP });
       notificarAdmins(`📦 *Carga de ${op.nombre}*\n📅 ${d.fecha_carga} | 📍 ${d.lugar}\n🍽️ $${toNum(d.comida).toFixed(2)} | 💧 $${toNum(d.aguas).toFixed(2)} | Total: $${total.toFixed(2)}`, { parse_mode:'Markdown' });
       return;
     }
@@ -539,8 +729,9 @@ bot.on('callback_query', async (query) => {
       const st = await getEstado(chatId);
       if (!st || st.estado !== 'nuevo_viaje_revision') return;
       const d = st.datos;
+      const folio = await folioBorrador(chatId, st);
+      const idx = await saveViaje({ fecha: d.fecha, cliente: d.cliente, destino: d.destino, hora: d.hora, folio });
       await clearEstado(chatId);
-      const idx = await saveViaje({ fecha: d.fecha, cliente: d.cliente, destino: d.destino, hora: d.hora });
       bot.sendMessage(chatId,
         `✅ *Viaje #${idx} guardado*\n\n📅 ${d.fecha} | 🏭 ${d.cliente}\n📍 ${d.destino} | 🕐 ${d.hora}\n\n¿Agregar otro? Usa el botón ➕ Nuevos viajes`,
         { parse_mode:'Markdown', ...MENU_ADMIN });
@@ -597,16 +788,18 @@ bot.on('callback_query', async (query) => {
       const st = await getEstado(chatId);
       if (!st || st.estado !== 'dv' || st.fase !== 'revision') return;
       const d = st.datos;
-      await clearEstado(chatId);
+      const folio = await folioBorrador(chatId, st);
       const menu = isAdmin(chatId) ? MENU_ADMIN : MENU_OP;
       let r;
       try {
         r = await registrarDiesel({ fechaISO: d.fecha, vale: d.folio, operador: d.operador, tracto: d.tracto,
-          km_nuevo: d.km_nuevo, km_ant: d.km_ant, litros: d.litros, foto: d.fotos.join('|') });
+          km_nuevo: d.km_nuevo, km_ant: d.km_ant, litros: d.litros, foto: d.fotos.join('|'), folio });
       } catch (e) {
         console.error('❌ ERROR guardando diésel:', e.message);
-        return bot.sendMessage(chatId, '⚠️ Error guardando. Avisa a Fabiola.\n\nUsa /reset para reiniciar.', menu);
+        return bot.sendMessage(chatId, '⚠️ No pude completar el registro. Toca Guardar para reintentar.', MENU_CONFIRM_DV);
       }
+      await clearEstado(chatId);
+      if (r.duplicado) return bot.sendMessage(chatId, 'Ese número de vale ya está registrado.', menu);
       bot.sendMessage(chatId,
         `⛽ *Carga de diésel registrada* ✅\n\nVale #${d.folio}\nKM recorridos: ${r.difKM || '—'}\nRendimiento: ${r.rend} km/lt`,
         { parse_mode:'Markdown', ...menu });
@@ -646,14 +839,14 @@ bot.on('callback_query', async (query) => {
  
   } catch(e) {
     console.error('Error callback:', data, e.message);
-    bot.sendMessage(chatId, '❌ Error. Usa /reset e intenta de nuevo.').catch(()=>{});
+    bot.sendMessage(chatId, '❌ No pude completar el paso. Intenta de nuevo.').catch(()=>{});
   }
 });
  
 // ═══════════════════════════════════════════════════════════
 //   MENSAJES DE TEXTO
 // ═══════════════════════════════════════════════════════════
-bot.on('message', (msg) => serializar(msg.chat.id, async () => {
+on('message', async (msg) => {
   const chatId = msg.chat.id;
   if (!msg.text || msg.text.startsWith('/')) return;
  
@@ -688,8 +881,8 @@ bot.on('message', (msg) => serializar(msg.chat.id, async () => {
           bot.sendMessage(chatId, '⚠️ No mandaste nada todavía.\nManda fotos o números primero, luego escribe *listo*', { parse_mode:'Markdown' });
           return;
         }
-        await clearEstado(chatId);
         await guardarRemision(op, viaje, archivos);
+        await clearEstado(chatId);
         notificarAdmins(`📋 *Remisión/Caja de ${op.nombre}*\n📍 ${viaje.destino} — ${viaje.fecha}\n🏭 ${viaje.cliente}`, { parse_mode:'Markdown' });
         for (const archivo of archivos) {
           if (archivo.tipo === 'foto') {
@@ -698,7 +891,7 @@ bot.on('message', (msg) => serializar(msg.chat.id, async () => {
             notificarAdmins(`📝 ${archivo.texto}`, {});
           }
         }
-        bot.sendMessage(chatId, `✅ Listo, le avisé a Fabiola 👍\n\n¡Buen viaje! 🚛`, { parse_mode:'Markdown', ...MENU_OP });
+        bot.sendMessage(chatId, `✅ Remisión guardada. Folio de viaje #${viaje.idx}\n\n¡Buen viaje! 🚛`, { parse_mode:'Markdown', ...MENU_OP });
         return;
       }
       const nuevosArchivos = [...(archivos||[]), { tipo: 'texto', texto: msg.text }];
@@ -800,14 +993,14 @@ bot.on('message', (msg) => serializar(msg.chat.id, async () => {
  
   } catch(e) {
     console.error('Error message handler:', e.message);
-    bot.sendMessage(chatId, '❌ Error. Usa /reset e intenta de nuevo.').catch(()=>{});
+    bot.sendMessage(chatId, '❌ No pude completar el paso. Intenta de nuevo.').catch(()=>{});
   }
-}));
+});
  
 // ═══════════════════════════════════════════════════════════
 //   GASTO SEMANAL: comando y carga del Excel (solo admins)
 // ═══════════════════════════════════════════════════════════
-bot.onText(/\/semanal/, async (msg) => {
+onText(/\/semanal/, async (msg) => {
   const chatId = msg.chat.id;
   if (!isAdmin(chatId)) return;
   try {
@@ -819,7 +1012,7 @@ bot.onText(/\/semanal/, async (msg) => {
 });
 
 // Repara las fórmulas de diferencia y rendimiento en todas las hojas ECO#NN (si quedaron con #ERROR!)
-bot.onText(/\/arreglarformulas/, async (msg) => {
+onText(/\/arreglarformulas/, async (msg) => {
   const chatId = msg.chat.id;
   if (!isAdmin(chatId)) return;
   try {
@@ -845,7 +1038,7 @@ bot.onText(/\/arreglarformulas/, async (msg) => {
 });
 
 // El admin manda GASTOS_2026.xlsx al bot → se carga a BASE_EXCEL → se manda el resumen semanal.
-bot.on('document', async (msg) => {
+on('document', async (msg) => {
   const chatId = msg.chat.id;
   if (!isAdmin(chatId)) return;
   const doc = msg.document;
@@ -878,12 +1071,17 @@ bot.on('document', async (msg) => {
 // ═══════════════════════════════════════════════════════════
 //   FOTOS
 // ═══════════════════════════════════════════════════════════
-bot.on('photo', (msg) => serializar(msg.chat.id, async () => {
+on('photo', async (msg) => {
   const chatId = msg.chat.id;
-  const fileId = msg.photo[msg.photo.length - 1].file_id;
+  let fileId = msg.photo[msg.photo.length - 1].file_id;
   try {
     const st     = await getEstado(chatId);
     const estado = st?.estado;
+    if (process.env.BOT_DATA_DIR && !fileId.startsWith('regis_') &&
+        (['dv', 'diesel_foto', 'esperando_remision'].includes(estado) || isAdmin(chatId))) {
+      const original = fileId;
+      fileId = await storage.savePhoto('telegram:' + original, () => descargarFoto(original));
+    }
     if (estado === 'dv') {
       if (st.fase === 'fotos' || st.fase === 'preguntas') {
         const guardada = await procesarFotoVale(chatId, st, fileId);
@@ -912,9 +1110,10 @@ bot.on('photo', (msg) => serializar(msg.chat.id, async () => {
     }
     bot.sendMessage(chatId, 'Para reportar usa el menú 👇', MENU_OP);
   } catch(e) {
-    console.error('Error photo handler:', e.message);
+    console.error('Error procesando foto:', e.code || e.name);
+    await bot.sendMessage(chatId, '⚠️ No pude guardar la foto. Vuelve a enviarla.');
   }
-}));
+});
  
 // ═══════════════════════════════════════════════════════════
 //   DIÉSEL: bitácora (pestaña "Diesel") + hoja de cada tractor (ECO#NN)
@@ -932,7 +1131,7 @@ const esTabDelTracto = (titulo, tracto) => {
 /** Como getRows, pero con números reales (sin coma decimal regional) y fechas ya con formato. */
 async function getRowsRaw(sheetId, tab) {
   const res = await getSheets().spreadsheets.values.get({
-    spreadsheetId: sheetId, range: `${tab}!A1:Z2000`,
+    spreadsheetId: sheetId, range: `${tab}!A:Z`,
     valueRenderOption: 'UNFORMATTED_VALUE', dateTimeRenderOption: 'FORMATTED_STRING',
   });
   return res.data.values || [];
@@ -962,23 +1161,28 @@ async function ultimoKm(tracto) {
 }
 
 /** Agrega la carga en la siguiente fila libre de la hoja del tracto, respetando sus fórmulas. */
-async function escribirEnHojaTracto({ fechaISO, vale, operador, tracto, km_nuevo, km_ant, litros }) {
+async function escribirEnHojaTracto({ fechaISO, vale, operador, tracto, km_nuevo, km_ant, litros, folio }) {
   const titulo = (await tabsDiesel()).find(t => esTabDelTracto(t, tracto));
   if (!titulo) return null;
-  const res  = await getSheets().spreadsheets.values.get({ spreadsheetId: SHEET_DIESEL, range: `${qTab(titulo)}!A1:A2000` });
+  const res  = await getSheets().spreadsheets.values.get({ spreadsheetId: SHEET_DIESEL, range: `${qTab(titulo)}!A:I` });
   const colA = res.data.values || [];
+  if (colA.some(row => String(row[8] || '').endsWith('[' + folio + ']'))) return titulo;
   let ultima = 2;                                                   // fila 2 = encabezados
   colA.forEach((r, i) => { if (i >= 2 && r[0] !== undefined && String(r[0]).trim() !== '') ultima = i + 1; });
   const f = ultima + 1;
   await updateRow(SHEET_DIESEL, `${qTab(titulo)}!A${f}:I${f}`, [
     fechaISO, Number(vale) || vale, Number(tracto), km_nuevo, km_ant > 0 ? km_ant : '',
     fDif(f), litros, fRend(f),
-    `Reportó ${operador} (Telegram)`,
-  ]);
+    `Reportó ${String(operador).replace(/[\r\n]/g, ' ')} [${folio}]`,
+  ], 'USER_ENTERED');
   return titulo;
 }
 
-async function registrarDiesel({ fechaISO, vale, operador, tracto, km_nuevo, km_ant, litros, foto }) {
+function registrarDiesel(datos) {
+  return serializar('diesel:guardado', () => guardarRegistroDiesel(datos));
+}
+
+async function guardarRegistroDiesel({ fechaISO, vale, operador, tracto, km_nuevo, km_ant, litros, foto, folio }) {
   const difKM = km_ant > 0 ? +(km_nuevo - km_ant).toFixed(1) : 0;
   const rend  = difKM > 0 && litros > 0 ? (difKM / litros).toFixed(2) : '—';
   // 1) bitácora con foto (se crea la pestaña "Diesel" si no existe)
@@ -986,11 +1190,11 @@ async function registrarDiesel({ fechaISO, vale, operador, tracto, km_nuevo, km_
   const rows = await getRows(SHEET_DIESEL, 'Diesel');
   if (rows.length === 0) await appendRow(SHEET_DIESEL, 'Diesel', ['Fecha','Vale','Operador','Tracto','KM Nuevo','KM Anterior','KM Recorridos','Litros','Rendimiento km/lt','Foto']);
   else if (!(rows[0] || []).includes('Foto')) await updateCell(SHEET_DIESEL, 'Diesel!J1', 'Foto');
-  await appendRow(SHEET_DIESEL, 'Diesel', [isoAMx(fechaISO), vale, operador, tracto, km_nuevo, km_ant, difKM, litros, rend === '—' ? '—' : Number(rend), foto || '']);
-  // 2) hoja del tracto (si existe). Si falla, la bitácora ya quedó guardada.
-  let tabTracto = null;
-  try { tabTracto = await escribirEnHojaTracto({ fechaISO, vale, operador, tracto, km_nuevo, km_ant, litros }); }
-  catch (e) { console.error('❌ No pude escribir en la hoja del tracto:', e.message); }
+  const duplicado = rows.slice(1).some(row => String(row[1]).trim() === String(vale).trim() && row[10] !== folio);
+  if (duplicado) return { duplicado: true };
+  await appendConFolio(SHEET_DIESEL, 'Diesel', 10, folio, [isoAMx(fechaISO), vale, operador, tracto, km_nuevo, km_ant, difKM, litros, rend === '—' ? '—' : Number(rend), foto || '']);
+  // Cada destino usa el mismo folio para reintentar tras escrituras parciales.
+  const tabTracto = await escribirEnHojaTracto({ fechaISO, vale, operador, tracto, km_nuevo, km_ant, litros, folio });
   return { difKM, rend, tabTracto };
 }
 
@@ -1017,7 +1221,8 @@ const DV_VACIO = () => ({ fotos: [], tickets: [], folio: '', fecha: '', importe:
 const mxn = n => '$' + Number(n).toLocaleString('es-MX', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
 async function descargarFoto(fileId) {
-  const r = await fetch(await bot.getFileLink(fileId));
+  if (fileId.startsWith('regis_')) return storage.readPhoto(fileId);
+  const r = await fetch(await bot.getFileLink(fileId), { signal: AbortSignal.timeout(15000) });
   if (!r.ok) throw new Error(`Telegram respondió ${r.status} al bajar la foto`);
   return Buffer.from(await r.arrayBuffer());
 }
@@ -1043,10 +1248,13 @@ async function procesarFotoVale(chatId, st, fileId) {
   const d = st.datos;
   let l = null;
   if (vale.disponible()) {
-    try { l = await vale.leer(await descargarFoto(fileId)); }
+    try {
+      const foto = await descargarFoto(fileId);
+      l = await vale.leer(foto, isPng(foto) ? 'image/png' : 'image/jpeg');
+    }
     catch (e) {
-      console.error('Lectura de foto:', e.message);
-      bot.sendMessage(chatId, '⚠️ No pude leer esa foto automáticamente. La guardo y al final te pregunto los datos.' + (isAdmin(chatId) ? `\n\n(Detalle para admins: ${String(e.message).slice(0, 160)})` : ''));
+      console.error('Lectura de foto:', e.status || e.code || e.name);
+      bot.sendMessage(chatId, '⚠️ No pude leer esa foto automáticamente. La guardo y al final te pregunto los datos.');
     }
   }
   if (l && l.calidad === 'ilegible') {
@@ -1169,10 +1377,12 @@ async function irRevisionVale(chatId, st) {
 
 // Flujo del admin (registrar diésel de cualquier operador)
 async function guardarDiesel(chatId, fotoFileId, d) {
-  await clearEstado(chatId);
   try {
+    const folio = await folioBorrador(chatId, await getEstado(chatId));
     const r = await registrarDiesel({ fechaISO: hoyISO(), vale: d.vale, operador: d.operador, tracto: d.tracto,
-      km_nuevo: toNum(d.km_nuevo), km_ant: toNum(d.km_ant), litros: toNum(d.litros), foto: fotoFileId || '' });
+      km_nuevo: toNum(d.km_nuevo), km_ant: toNum(d.km_ant), litros: toNum(d.litros), foto: fotoFileId || '', folio });
+    await clearEstado(chatId);
+    if (r.duplicado) return bot.sendMessage(chatId, 'Ese número de vale ya está registrado.', MENU_ADMIN);
     bot.sendMessage(chatId, `⛽ *Diésel registrado* ✅\n\nOperador: ${d.operador}\nTracto: #${d.tracto}\nKM recorridos: ${r.difKM}\nRendimiento: ${r.rend} km/lt\nVale: #${d.vale}${r.tabTracto ? '\n📗 Guardado en ' + r.tabTracto : ''}`, { parse_mode:'Markdown', ...MENU_ADMIN });
     if (fotoFileId) notificarAdminsFoto(fotoFileId, `⛽ Vale — ${d.operador} | Tracto #${d.tracto} | ${isoAMx(hoyISO())}`);
     notificarAdmins(`⛽ *Diésel* — ${d.operador} | Tracto #${d.tracto} | KM: ${r.difKM} | ${r.rend} km/lt | Vale #${d.vale}`, { parse_mode:'Markdown' });
@@ -1185,20 +1395,18 @@ async function guardarDiesel(chatId, fotoFileId, d) {
 // ── ERRORES GLOBALES ──────────────────────────────────────
 bot.on('error', e => console.error('Bot error:', e.message));
 process.on('uncaughtException',  e => console.error('uncaughtException:', e.message));
-process.on('unhandledRejection', e => console.error('unhandledRejection:', e));
+process.on('unhandledRejection', e => console.error('unhandledRejection:', e?.code || e?.name));
  
 // ═══════════════════════════════════════════════════════════
 //   DASHBOARD ADMIN
 // ═══════════════════════════════════════════════════════════
 app.get('/dashboard', (req, res) => {
-  const TOKEN_DASHBOARD = process.env.DASHBOARD_TOKEN || 'regis2024';
-  if (req.query.token !== TOKEN_DASHBOARD) return res.status(401).send('No autorizado');
+
   res.sendFile(path.join(__dirname, 'public', 'vista-admin.html'));
 });
  
 app.get('/api/admin', async (req, res) => {
-  const TOKEN_DASHBOARD = process.env.DASHBOARD_TOKEN || 'regis2024';
-  if (req.query.token !== TOKEN_DASHBOARD) return res.status(401).json({ ok: false });
+
   try {
     const ops        = await getOperadores();
     const viajes     = await getViajes();
@@ -1225,8 +1433,7 @@ app.get('/api/admin', async (req, res) => {
 });
  
 app.post('/api/admin/viaje', async (req, res) => {
-  const TOKEN_DASHBOARD = process.env.DASHBOARD_TOKEN || 'regis2024';
-  if (req.query.token !== TOKEN_DASHBOARD) return res.status(401).json({ ok: false });
+
   try {
     const { fecha, cliente, destino, hora, operador } = req.body;
     if (!fecha || !cliente || !destino) return res.json({ ok: false, error: 'Faltan campos' });
@@ -1234,7 +1441,7 @@ app.post('/api/admin/viaje', async (req, res) => {
     if (operador) {
       const ops = await getOperadores();
       const op  = Object.values(ops).find(o => o.nombre.toLowerCase() === operador.toLowerCase());
-      if (op) bot.sendMessage(op.chatId, `🚛 *¡Tienes un nuevo viaje!*\n\n📍 *Destino:* ${destino}\n📅 *Fecha:* ${fecha}\n🕐 *Hora:* ${hora || 'Por confirmar'}\n🏭 *Cliente:* ${cliente}\n\n¿Puedes confirmarlo?`, { parse_mode: 'Markdown', ...MENU_OP });
+      if (op && !(await avisarWhatsApp(op, { id: idx, destination: destino, date: fecha, time: hora || 'Por confirmar', client: cliente }))) bot.sendMessage(op.chatId, `🚛 *¡Tienes un nuevo viaje!*\n\n📍 *Destino:* ${destino}\n📅 *Fecha:* ${fecha}\n🕐 *Hora:* ${hora || 'Por confirmar'}\n🏭 *Cliente:* ${cliente}\n\n¿Puedes confirmarlo?`, { parse_mode: 'Markdown', ...MENU_OP });
     }
     notificarAdmins(`📋 Viaje #${idx} creado desde dashboard\n📍 ${destino} | 📅 ${fecha} | 🏭 ${cliente}${operador ? '\n🚛 Asignado a: ' + operador : ''}`, { parse_mode: 'Markdown' });
     res.json({ ok: true, idx });
@@ -1246,8 +1453,7 @@ app.post('/api/admin/viaje', async (req, res) => {
 
 // ── NUEVOS ENDPOINTS: CAJA / REMISIONES / DIÉSEL / CARGAS ──
 app.get('/api/admin/remisiones', async (req, res) => {
-  const TOKEN_DASHBOARD = process.env.DASHBOARD_TOKEN || 'regis2024';
-  if (req.query.token !== TOKEN_DASHBOARD) return res.status(401).json({ ok: false });
+
   try {
     const rows    = await getRows(SHEET_BOT, 'Remisiones');
     const headers = rows[0] || [];
@@ -1261,6 +1467,8 @@ app.get('/api/admin/remisiones', async (req, res) => {
       fechaViaje: r[col('Fecha Viaje')]    || '',
       datos:      r[col('Datos Remision')] || '',
       tieneFotos: r[col('Tiene Fotos')]    || 'No',
+      fotos: r[col('Fotos')] || '',
+      folio: r[col('Folio')] || '',
     })).reverse();
     res.json({ ok: true, remisiones });
   } catch (e) {
@@ -1270,8 +1478,7 @@ app.get('/api/admin/remisiones', async (req, res) => {
 });
 
 app.get('/api/admin/caja', async (req, res) => {
-  const TOKEN_DASHBOARD = process.env.DASHBOARD_TOKEN || 'regis2024';
-  if (req.query.token !== TOKEN_DASHBOARD) return res.status(401).json({ ok: false });
+
   try {
     const rows    = await getRows(SHEET_BOT, 'Remisiones');
     const headers = rows[0] || [];
@@ -1299,8 +1506,7 @@ app.get('/api/admin/caja', async (req, res) => {
 });
 
 app.get('/api/admin/diesel', async (req, res) => {
-  const TOKEN_DASHBOARD = process.env.DASHBOARD_TOKEN || 'regis2024';
-  if (req.query.token !== TOKEN_DASHBOARD) return res.status(401).json({ ok: false });
+
   try {
     const rows    = await getRowsRaw(SHEET_DIESEL, 'Diesel');
     const headers = rows[0] || [];
@@ -1316,6 +1522,7 @@ app.get('/api/admin/diesel', async (req, res) => {
       litros:       parseFloat(r[col('Litros')])        || 0,
       rendimiento:  r[col('Rendimiento km/lt')]     || '—',
       foto:         r[col('Foto')]                  || '',
+      folio:        r[col('Folio')]                 || '',
     })).reverse();
     res.json({ ok: true, diesel });
   } catch (e) {
@@ -1326,15 +1533,13 @@ app.get('/api/admin/diesel', async (req, res) => {
 
 // Sirve la foto del vale guardada en Telegram (solo con el token del panel)
 app.get('/api/admin/foto', async (req, res) => {
-  if (req.query.token !== (process.env.DASHBOARD_TOKEN || 'regis2024')) return res.status(401).send('No autorizado');
+
   const id = String(req.query.id || '');
   if (!/^[A-Za-z0-9_-]{10,250}$/.test(id)) return res.status(400).send('Foto inválida');
   try {
-    const url = await bot.getFileLink(id);
-    const r = await fetch(url);
-    if (!r.ok) throw new Error(`Telegram respondió ${r.status}`);
-    res.set({ 'Content-Type': 'image/jpeg', 'Cache-Control': 'private, max-age=86400' });
-    res.send(Buffer.from(await r.arrayBuffer()));
+    const data = await descargarFoto(id);
+    res.set({ 'Content-Type': isPng(data) ? 'image/png' : 'image/jpeg', 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff' });
+    res.send(data);
   } catch (e) {
     console.error('Error API foto:', e.message);
     res.status(404).send('Foto no disponible');
@@ -1342,8 +1547,7 @@ app.get('/api/admin/foto', async (req, res) => {
 });
 
 app.get('/api/admin/cargas', async (req, res) => {
-  const TOKEN_DASHBOARD = process.env.DASHBOARD_TOKEN || 'regis2024';
-  if (req.query.token !== TOKEN_DASHBOARD) return res.status(401).json({ ok: false });
+
   try {
     const rows    = await getRows(SHEET_BOT, 'Cargas');
     const headers = rows[0] || [];
@@ -1364,7 +1568,7 @@ app.get('/api/admin/cargas', async (req, res) => {
 });
  
 app.get('/api/admin/semanal', async (req, res) => {
-  if (req.query.token !== DASH_TOKEN()) return res.status(401).json({ ok: false });
+
   try {
     const ref = /^\d{4}-\d{2}-\d{2}$/.test(req.query.ref || '') ? req.query.ref : null;
     const datos = await dashboard.datosSemanales({ getSheets, spreadsheetId: SHEET_BOT, tab: DASH_TAB, ref });
@@ -1378,12 +1582,12 @@ app.get('/api/admin/semanal', async (req, res) => {
 // ═══════════════════════════════════════════════════════════
 //   ARRANQUE
 // ═══════════════════════════════════════════════════════════
-app.listen(PORT, async () => {
+storage.ready().then(() => app.listen(PORT, async () => {
   console.log(`🚛 Servidor en puerto ${PORT}`);
-  console.log(`👥 Admins: ${ADMIN_IDS.length} — ${ADMIN_IDS.join(', ')}`);
+  console.log(`Administradores configurados: ${ADMIN_IDS.length}`);
   console.log(vale.disponible() ? `🔎 Lectura automática de vales: ACTIVA (${vale.proveedor()})` : '🔎 Lectura automática de vales: desactivada (falta ANTHROPIC_API_KEY o GEMINI_API_KEY)');
   try {
-    dashboard.programar({ bot, chatIds: ADMIN_IDS, getSheets, spreadsheetId: SHEET_BOT, tab: DASH_TAB, panelUrl: panelUrl(), expr: DASH_CRON });
+    if (ADMIN_IDS.length) dashboard.programar({ bot, chatIds: ADMIN_IDS, getSheets, spreadsheetId: SHEET_BOT, tab: DASH_TAB, panelUrl: panelUrl(), expr: DASH_CRON });
   } catch (e) { console.error('❌ No se pudo programar el resumen semanal:', e.message); }
  
   if (!WEBHOOK_URL) {
@@ -1391,12 +1595,12 @@ app.listen(PORT, async () => {
     return;
   }
   try {
-    await bot.deleteWebHook();
-    await new Promise(r => setTimeout(r, 1000));
-    const wh = `${WEBHOOK_URL}/bot${TOKEN}`;
-    await bot.setWebHook(wh);
-    console.log(`✅ Webhook: ${wh}`);
+    await telegram.setWebHook(new URL('/webhooks/telegram', WEBHOOK_URL).href, { secret_token: TELEGRAM_SECRET });
+    console.log('Webhook de Telegram registrado');
   } catch(e) {
-    console.error('❌ Error webhook:', e.message);
+    console.error('Error registrando webhook de Telegram:', e.code || e.name);
   }
+})).catch(error => {
+  console.error('No se pudo iniciar el almacenamiento:', error.code || error.name);
+  process.exitCode = 1;
 });
