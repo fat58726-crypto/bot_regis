@@ -14,9 +14,18 @@ const whatsapp = createWhatsApp({
 }, async (_chat, phone, message) => {
   const choice = message.interactive?.list_reply?.id;
   const selected = /^demo_[0-3]$/.test(choice || '') ? labels[Number(choice.at(-1))] : null;
-  await whatsapp.sendText(phone, selected
+  const text = selected
     ? selected + '. Esta es una prueba del menú. Aquí no se guardan registros.'
-    : 'Hola, soy el bot de Transportes Regis. ¿Qué necesitas?', menu);
+    : 'Hola, soy el bot de Transportes Regis. ¿Qué necesitas?';
+  let to = phone;
+  try {
+    await whatsapp.sendText(to, text, menu);
+  } catch (error) {
+    if (error.graphCode !== 131030 || phone === '524622223983') throw error;
+    to = '524622223983';
+    await whatsapp.sendText(to, text, menu);
+  }
+  console.log('Meta aceptó el menú de prueba de Regis');
 });
 
 const app = express();

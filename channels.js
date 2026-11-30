@@ -41,7 +41,15 @@ function createWhatsApp(env, sendUpdate) {
       body: JSON.stringify({ messaging_product: 'whatsapp', to: phone, ...payload }),
       signal: AbortSignal.timeout(15000),
     });
-    checked(response, 'WhatsApp mensajes');
+    if (!response.ok) {
+      const detail = await response.json().catch(() => ({}));
+      const code = Number(detail.error?.code) || 0;
+      const subcode = Number(detail.error?.error_subcode) || 0;
+      throw Object.assign(new Error('WhatsApp mensajes HTTP ' + response.status + ' Meta ' + code + '/' + subcode), {
+        code: 'WA_' + response.status + '_' + code + '_' + subcode,
+        graphCode: code,
+      });
+    }
   }
 
   async function sendText(phone, text, options = {}) {
