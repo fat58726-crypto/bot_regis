@@ -7,7 +7,7 @@ const path        = require('path');
 const { AsyncLocalStorage } = require('node:async_hooks');
 const { randomUUID } = require('node:crypto');
 const { createWhatsApp, createStorage, equal, isPng } = require('./channels');
-const { startTripNotices } = require('./trip-notices');
+const { startTripNotices, noticeForTrip, requestNoticeRetry } = require('./trip-notices');
 const { adminWhatsApp } = require('./whatsapp-admin');
 const dashboard   = require('./dashboard');
 const vale        = require('./vale');
@@ -103,7 +103,7 @@ const whatsapp = createWhatsApp(process.env, async (chat, phone, message) => {
   const key = 'whatsapp:' + message.id;
   const choice = message.interactive?.button_reply?.id || message.interactive?.list_reply?.id || message.button?.payload;
   if (choice) {
-    if (!/^(cancelar|confirmar_viaje|elegir_viaje_\d+|iniciar_gastos|gastos_ok|gastos_repetir|iniciar_carga|carga_ok|carga_repetir|op_diesel|dv_hoy|dv_ok|dv_repetir)$/.test(choice)) return;
+    if (!/^(cancelar|mis_viajes|confirmar_viaje|elegir_viaje_\d+|iniciar_gastos|gastos_ok|gastos_repetir|iniciar_carga|carga_ok|carga_repetir|op_diesel|dv_hoy|dv_ok|dv_repetir)$/.test(choice)) return;
     return dispatch(chat, 'callback_query', { message: msg, data: choice }, key, phone);
   }
   if (message.type === 'image') {
@@ -112,6 +112,7 @@ const whatsapp = createWhatsApp(process.env, async (chat, phone, message) => {
   }
   if (message.type !== 'text') return;
   msg.text = message.text.body;
+  if (/^mis viajes$/i.test(msg.text.trim())) return dispatch(chat, 'callback_query', { message: msg, data: 'mis_viajes' }, key, phone);
   if (msg.text.startsWith('/')) return;
   if (/^(hola|menú|menu)$/i.test(msg.text.trim())) {
     return serializar(chat, () => storage.once(key, async () => {
@@ -283,6 +284,7 @@ function notificarAdminsFoto(fileId, caption) {
  
 // ── MENÚS ─────────────────────────────────────────────────
 const MENU_OP = { reply_markup: { inline_keyboard: [
+  [{ text: 'Mis viajes', callback_data: 'mis_viajes' }],
   [{ text: '✅ Confirmar mi viaje',  callback_data: 'confirmar_viaje' }],
   [{ text: '💰 Reportar mis gastos', callback_data: 'iniciar_gastos'  }],
   [{ text: '📦 Registrar carga',     callback_data: 'iniciar_carga'   }],
@@ -381,7 +383,7 @@ async function getViajes() {
   const rows = await getRows(SHEET_BOT, 'Viajes');
   return rows
     .filter(r => r[0] && r[0] !== 'idx')
-    .map(r => ({ idx: r[0], fecha: r[1], cliente: r[2], destino: r[3], hora: r[4], operador: r[5]||'', confirmado: r[6]||'', folio: r[7]||'' }));
+    .map(r => ({ idx: r[0], fecha: r[1], cliente: r[2], destino: r[3], hora: r[4], operador: r[5]||'', confirmado: r[6]||'', folio: r[7]||'', cancelado: r[8] === 'cancelado' }));
 }
  
 function saveViaje(v) {
@@ -445,7 +447,7 @@ async function folioBorrador(chatId, state) {
   return folio;
 }
 
-async function appendConFolio(sheet, tab, col, folio, values) {
+async function appendConFolio(sheet, tab, col, folio, values, extra = []) {
   if (values.length !== col) throw new Error('Columna de folio incorrecta');
   const rows = await getRows(sheet, tab);
   if (rows.some(row => row[col] === folio)) return;
@@ -453,7 +455,7 @@ async function appendConFolio(sheet, tab, col, folio, values) {
     const letter = String.fromCharCode(65 + col);
     await updateCell(sheet, tab + '!' + letter + '1', 'Folio');
   }
-  await appendRow(sheet, tab, [...values, folio]);
+  await appendRow(sheet, tab, [...values, folio, ...extra]);
 }
 
 async function guardarRemision(op, viaje, archivos) {
@@ -463,12 +465,15 @@ async function guardarRemision(op, viaje, archivos) {
   } else if (rows[0][8] !== 'Fotos') {
     await updateCell(SHEET_BOT, 'Remisiones!I1', 'Fotos');
   }
+  if (rows[0]?.[10] !== 'Viaje') await updateCell(SHEET_BOT, 'Remisiones!K1', 'Viaje');
+  if (rows[0]?.[11] !== 'FolioViaje') await updateCell(SHEET_BOT, 'Remisiones!L1', 'FolioViaje');
   const fotos = archivos.filter(a => a.tipo === 'foto').map(a => a.fileId);
   const texto = archivos.filter(a => a.tipo === 'texto').map(a => a.texto).join(' | ');
-  await appendConFolio(SHEET_BOT, 'Remisiones', 9, 'viaje-' + (viaje.folio || [viaje.idx, viaje.fecha, op.chatId, viaje.cliente, viaje.destino].join(':')), [
+  const folio = 'viaje-' + (viaje.folio || [viaje.idx, viaje.fecha, op.chatId, viaje.cliente, viaje.destino].join(':'));
+  await appendConFolio(SHEET_BOT, 'Remisiones', 9, folio, [
     hoyISO(), op.nombre, op.tracto, viaje.cliente || '', viaje.destino || '',
     viaje.fecha || '', texto || '(solo fotos)', fotos.length ? 'Sí' : 'No', fotos.join('|'),
-  ]);
+  ], [String(viaje.idx), viaje.folio || '']);
 }
 
  
@@ -600,6 +605,19 @@ on('callback_query', async (query) => {
         : bot.sendMessage(chatId, '↩️ Cancelado.', MENU_OP);
     }
  
+    if (data === 'mis_viajes') {
+      const op = (await getOperadores())[String(chatId)];
+      if (!op) return bot.sendMessage(chatId, 'No encontré tu ficha de operador.');
+      const trips = (await getViajes()).filter(v => !v.cancelado &&
+        v.operador.trim().toLowerCase() === op.nombre.trim().toLowerCase()).reverse();
+      const pending = trips.filter(v => v.confirmado !== 'si');
+      const recent = trips.filter(v => v.confirmado === 'si').slice(0, 5);
+      const line = v => '#' + v.idx + ' · ' + v.destino + ' · ' + v.fecha + ' ' + (v.hora || '');
+      const summary = ['Mis viajes', '', 'Pendientes (' + pending.length + ')',
+        ...pending.slice(0, 8).map(line), '', 'Últimos confirmados', ...recent.map(line)].join('\n');
+      return bot.sendMessage(chatId, trips.length ? summary : 'Todavía no tienes viajes asignados.', MENU_OP);
+    }
+
     if (data === 'confirmar_viaje') {
       const ops = await getOperadores();
       const op  = ops[String(chatId)];
@@ -607,7 +625,7 @@ on('callback_query', async (query) => {
       const viajes     = await getViajes();
       const misViajes  = viajes.filter(v =>
         v.operador.toLowerCase().trim() === op.nombre.toLowerCase().trim() &&
-        v.confirmado !== 'si'
+        v.confirmado !== 'si' && !v.cancelado
       );
       if (misViajes.length === 0) return bot.sendMessage(chatId, '📋 No tienes viajes pendientes.\n\n¿Qué más necesitas?', MENU_OP);
  
@@ -642,7 +660,7 @@ on('callback_query', async (query) => {
       const idxElegido = data.replace('elegir_viaje_', '');
       const viajes     = await getViajes();
       const miViaje    = viajes.find(v => String(v.idx) === idxElegido &&
-        v.confirmado !== 'si' && v.operador.trim().toLowerCase() === op.nombre.trim().toLowerCase());
+        v.confirmado !== 'si' && !v.cancelado && v.operador.trim().toLowerCase() === op.nombre.trim().toLowerCase());
       if (!miViaje) return bot.sendMessage(chatId, '❌ No se encontró ese viaje.', MENU_OP);
       const rowIdx = await getViajeRowIdx(miViaje.idx);
       if (rowIdx < 0) throw new Error('Viaje no encontrado');
@@ -687,7 +705,7 @@ on('callback_query', async (query) => {
       if (rows.length === 0) await appendRow(SHEET_BOT, 'Gastos', ['Fecha','Operador','Tracto','Cliente','Destino','Días','Anticipo','Comida','Aguas','Casetas','Pensión','Federales','Otros','Descripción Otros','Total','Diferencia']);
       await appendConFolio(SHEET_BOT, 'Gastos', 16, folio, [d.fecha_viaje, op.nombre, op.tracto, d.cliente, d.destino, d.dias, anticipo, toNum(d.comida), toNum(d.aguas), toNum(d.casetas), toNum(d.pension), toNum(d.federales), toNum(d.otros), d.desc_otros, total, diferencia]);
       await clearEstado(chatId);
-      bot.sendMessage(chatId, `${diferencia>=0?'✅':'🔴'} *Gastos guardados.* Folio ${folio}`, { parse_mode:'Markdown', ...MENU_OP });
+      bot.sendMessage(chatId, `✅ Gastos guardados.\nFolio: ${folio}\nDestino: ${d.destino}\nAnticipo: ${mxn(anticipo)}\nTotal: ${mxn(total)}\nDiferencia: ${mxn(diferencia)}`, MENU_OP);
       notificarAdmins(`💰 *Gastos de ${op.nombre}*\n📅 ${d.fecha_viaje} | 📍 ${d.destino} | 🏭 ${d.cliente} | ${d.dias} día(s)\nAnticipo: $${anticipo} | Total: $${total.toFixed(2)}\n${diferencia>=0?'✅':'🔴'} Diferencia: $${diferencia.toFixed(2)}\n📝 Otros: ${d.desc_otros}`, { parse_mode:'Markdown' });
       if (diferencia < 0) notificarAdmins(`⚠️ *ALERTA* ${op.nombre} gastó $${Math.abs(diferencia).toFixed(2)} más del anticipo.`, { parse_mode:'Markdown' });
       return;
@@ -711,7 +729,7 @@ on('callback_query', async (query) => {
       if (rowsCarga.length === 0) await appendRow(SHEET_BOT, 'Cargas', ['Fecha','Operador','Tracto','Lugar','Comida','Aguas']);
       await appendConFolio(SHEET_BOT, 'Cargas', 6, folio, [d.fecha_carga, op.nombre, op.tracto, d.lugar, toNum(d.comida), toNum(d.aguas)]);
       await clearEstado(chatId);
-      bot.sendMessage(chatId, `✅ *Carga registrada.* Folio ${folio}`, { parse_mode:'Markdown', ...MENU_OP });
+      bot.sendMessage(chatId, `✅ Carga registrada.\nFolio: ${folio}\nLugar: ${d.lugar}\nTotal: ${mxn(total)}`, MENU_OP);
       notificarAdmins(`📦 *Carga de ${op.nombre}*\n📅 ${d.fecha_carga} | 📍 ${d.lugar}\n🍽️ $${toNum(d.comida).toFixed(2)} | 💧 $${toNum(d.aguas).toFixed(2)} | Total: $${total.toFixed(2)}`, { parse_mode:'Markdown' });
       return;
     }
@@ -818,7 +836,7 @@ on('callback_query', async (query) => {
       await clearEstado(chatId);
       if (r.duplicado) return bot.sendMessage(chatId, 'Ese número de vale ya está registrado.', menu);
       bot.sendMessage(chatId,
-        `⛽ *Carga de diésel registrada* ✅\n\nVale #${d.folio}\nKM recorridos: ${r.difKM || '—'}\nRendimiento: ${r.rend} km/lt`,
+        `⛽ *Carga de diésel registrada* ✅\n\nVale #${d.folio}\nFolio: ${folio}\nLitros: ${d.litros}\nKM recorridos: ${r.difKM || '—'}\nRendimiento: ${r.rend} km/lt`,
         { parse_mode:'Markdown', ...menu });
       const alertas = [];
       if (d.km_ant > 0 && d.km_nuevo <= d.km_ant) alertas.push('⚠️ El kilometraje no es mayor al de la carga anterior');
@@ -908,7 +926,8 @@ on('message', async (msg) => {
             notificarAdmins(`📝 ${archivo.texto}`, {});
           }
         }
-        bot.sendMessage(chatId, `✅ Remisión guardada. Folio de viaje #${viaje.idx}\n\n¡Buen viaje! 🚛`, { parse_mode:'Markdown', ...MENU_OP });
+        const fotos = archivos.filter(archivo => archivo.tipo === 'foto').length;
+        bot.sendMessage(chatId, `✅ Remisión guardada.\nFolio de viaje #${viaje.idx}\nDestino: ${viaje.destino}\nFotos: ${fotos}`, MENU_OP);
         return;
       }
       const nuevosArchivos = [...(archivos||[]), { tipo: 'texto', texto: msg.text }];
@@ -1442,7 +1461,11 @@ app.get('/api/admin', async (req, res) => {
       nombre: o.nombre, tracto: o.tracto, chatId: o.chatId,
       viajes: viajes.filter(v => v.operador.toLowerCase().trim() === o.nombre.toLowerCase().trim() && v.confirmado === 'si').length
     })).sort((a, b) => b.viajes - a.viajes);
-    res.json({ ok: true, operadores: Object.values(ops), viajes: [...viajes].reverse(), gastos, marcador });
+    const notices = await storage.readState('trip-notices') || {};
+    const trips = await Promise.all(viajes.map(async viaje => ({
+      ...viaje, aviso: await noticeForTrip(storage, notices, viaje),
+    })));
+    res.json({ ok: true, operadores: Object.values(ops), viajes: trips.reverse(), gastos, marcador, cambiosViaje: pilotOnly });
   } catch (e) {
     console.error('Error API admin:', e.message);
     res.json({ ok: false, error: e.message });
@@ -1469,6 +1492,55 @@ app.post('/api/admin/viaje', async (req, res) => {
   }
 });
 
+app.post('/api/admin/viaje/actualizar', async (req, res) => {
+  if (!pilotOnly) return res.sendStatus(404);
+  const { idx, original, cambios, cancelar } = req.body || {};
+  if (!/^\d+$/.test(String(idx)) || !original || (!cancelar && !cambios)) return res.sendStatus(400);
+  try {
+    const result = await serializar('viajes:numeracion', async () => {
+      const rows = await getRows(SHEET_BOT, 'Viajes');
+      const matching = rows.map((row, index) => ({ row, index })).filter(({ row }) => String(row[0]) === String(idx));
+      if (matching.length !== 1) return { status: 409, error: 'El folio ya no identifica un viaje único.' };
+      const { row, index } = matching[0];
+      const fields = ['fecha', 'cliente', 'destino', 'hora', 'operador', 'confirmado', 'folio'];
+      if (row[8] === 'cancelado' || fields.some((name, i) => String(row[i + 1] || '') !== String(original[name] || ''))) {
+        return { status: 409, error: 'El viaje cambió. Recarga antes de editarlo.' };
+      }
+      if (cancelar === true) {
+        await updateRow(SHEET_BOT, `Viajes!G${index + 1}:I${index + 1}`, ['si', row[7] || '', 'cancelado']);
+        return { status: 200 };
+      }
+      const values = fields.slice(0, 5).map(field => typeof cambios[field] === 'string' ? cambios[field].trim() : '');
+      if (values.some(value => value.length > 150) || values.slice(0, 3).some(value => !value)) {
+        return { status: 400, error: 'Completa la fecha, el cliente y el destino.' };
+      }
+      if (values[4] && !Object.values(await getOperadores()).some(op => op.nombre === values[4])) {
+        return { status: 400, error: 'El operador ya no está disponible.' };
+      }
+      await updateRow(SHEET_BOT, `Viajes!B${index + 1}:G${index + 1}`, [...values, values[4] === row[5] ? row[6] || '' : '']);
+      return { status: 200 };
+    });
+    res.status(result.status).json({ ok: result.status === 200, error: result.error });
+  } catch (error) {
+    console.error('Actualización de viaje:', error.code || error.name);
+    res.status(503).json({ ok: false, error: 'No se pudo guardar el cambio.' });
+  }
+});
+
+app.post('/api/admin/viaje/reintentar', async (req, res) => {
+  if (!pilotOnly) return res.sendStatus(404);
+  try {
+    const trips = (await getViajes()).filter(trip => String(trip.idx) === String(req.body?.idx));
+    if (trips.length !== 1 || !(await requestNoticeRetry(storage, trips[0]))) {
+      return res.status(409).json({ ok: false, error: 'No hay un aviso fallido para reenviar.' });
+    }
+    res.json({ ok: true });
+  } catch (error) {
+    console.error('Reintento de aviso:', error.code || error.name);
+    res.status(503).json({ ok: false, error: 'No se pudo programar el reintento.' });
+  }
+});
+
 // ── NUEVOS ENDPOINTS: CAJA / REMISIONES / DIÉSEL / CARGAS ──
 app.get('/api/admin/remisiones', async (req, res) => {
 
@@ -1487,6 +1559,8 @@ app.get('/api/admin/remisiones', async (req, res) => {
       tieneFotos: r[col('Tiene Fotos')]    || 'No',
       fotos: r[col('Fotos')] || '',
       folio: r[col('Folio')] || '',
+      viaje: r[col('Viaje')] || '',
+      viajeFolio: r[col('FolioViaje')] || '',
     })).reverse();
     res.json({ ok: true, remisiones });
   } catch (e) {

@@ -114,13 +114,15 @@ test('piloto con Express, Sheets y proveedores simulados', async t => {
   assert.equal((await inbound('a', text('Hola'), '525550000009')).status, 200);
   assert.equal(outbound.length, 0);
   assert.equal((await inbound('a', text('Hola'))).status, 200);
-  assert.equal(outbound.at(-1).interactive.action.sections[0].rows.length, 4);
+  assert.equal(outbound.at(-1).interactive.action.sections[0].rows.length, 5);
   await inbound('a', text('Hola'));
   assert.equal(outbound.length, 1);
   await inbound('b', button('elegir_viaje_1'), '5215550000001');
   assert.equal(tables.Viajes[1][6], '');
   await inbound('c', button('confirmar_viaje'));
   assert.equal(tables.Viajes[1][6], 'si');
+  await inbound('my-trips', button('mis_viajes'));
+  assert.match(outbound.at(-1).interactive.body.text, /Últimos confirmados[\s\S]+#1/);
   await inbound('d', { type: 'image', image: { id: '345' } });
   await inbound('e', text('REM-33'));
   failClear = true;
@@ -183,4 +185,47 @@ test('piloto con Express, Sheets y proveedores simulados', async t => {
 
   // Ana ya inició una ventana de atención con su mensaje anterior.
 
+});
+
+test('el seguimiento distingue entregas, cambios y cancelaciones sin reenviar el historial', async () => {
+  const { startTripNotices, noticeForTrip } = require('./trip-notices');
+  const timers = [];
+  const originalSetInterval = global.setInterval;
+  const data = {};
+  const storage = {
+    readState: async key => structuredClone(data[key]),
+    writeState: async (key, value) => { data[key] = structuredClone(value); },
+  };
+  const history = { idx: '1', operador: 'Mary', destino: 'León', confirmado: '' };
+  let trips = [history];
+  const notices = [];
+  global.setInterval = callback => { timers.push(callback); return { unref() {} }; };
+  try {
+    startTripNotices({
+      storage, getViajes: async () => trips,
+      getOperadores: async () => ({ 7: { chatId: '7', nombre: 'Mary' } }),
+      whatsapp: {
+        isLinked: () => true, checkTripTemplate: async () => {},
+        assignment: async (_chat, trip, kind) => {
+          notices.push([trip.id, kind]);
+          return 'message-' + notices.length;
+        },
+      },
+    });
+  } finally { global.setInterval = originalSetInterval; }
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(notices, []);
+  const trip = { idx: '2', operador: 'Mary', destino: 'Silao', confirmado: '' };
+  trips = [history, trip];
+  await timers[0]();
+  await timers[0]();
+  assert.deepEqual(notices, [['2', 'assigned']]);
+  data['delivery-message-1'] = { status: 'delivered', at: 123 };
+  assert.equal((await noticeForTrip(storage, data['trip-notices'], trip)).status, 'delivered');
+  trip.destino = 'Irapuato';
+  await timers[0]();
+  trip.cancelado = true;
+  await timers[0]();
+  await timers[0]();
+  assert.deepEqual(notices, [['2', 'assigned'], ['2', 'updated'], ['2', 'cancelled']]);
 });

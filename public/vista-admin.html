@@ -371,6 +371,7 @@
             <option value="conf">Confirmados</option>
             <option value="pend">Pendientes</option>
             <option value="sinop">Sin operador</option>
+            <option value="cancelado">Cancelados</option>
           </select>
           <select id="filtroViajeOperador"><option value="">Todos los operadores</option></select>
           <span class="count" id="countViajes"></span>
@@ -378,7 +379,7 @@
 
         <div class="table-wrap">
           <table>
-            <thead><tr><th>#</th><th>Fecha</th><th>Cliente</th><th>Destino</th><th>Hora</th><th>Operador</th><th>Estado</th></tr></thead>
+            <thead><tr><th>#</th><th>Fecha</th><th>Cliente</th><th>Destino</th><th>Hora</th><th>Operador</th><th>Estado</th><th>Aviso WhatsApp</th><th>Comprobantes</th><th>Acciones</th></tr></thead>
             <tbody id="lista-viajes"></tbody>
           </table>
           <div class="pagination" id="pagViajes"></div>
@@ -611,6 +612,20 @@
 
 <div class="toast" id="toast"></div>
 
+<dialog id="editarViaje" style="width:min(420px,92vw); border:1px solid var(--border); border-radius:12px; padding:20px">
+  <form id="editarViajeForm" class="form-grid">
+    <h2>Editar viaje</h2>
+    <label>Fecha <input name="fecha" required maxlength="150"></label>
+    <label>Cliente <input name="cliente" required maxlength="150"></label>
+    <label>Destino <input name="destino" required maxlength="150"></label>
+    <label>Hora <input name="hora" maxlength="150"></label>
+    <label>Operador <select name="operador"></select></label>
+    <div>
+      <button class="btn-primary" type="submit">Guardar cambios</button>
+      <button type="button" id="cerrarEdicionViaje">Cerrar</button>
+    </div>
+  </form>
+</dialog>
 <script>
 let DATA = { operadores: [], viajes: [], gastos: [], marcador: [], caja: [], remisiones: [], diesel: [], cargas: [] };
 let charts = {};
@@ -784,7 +799,7 @@ async function cargarDatos(){
       caja: caja.caja||[], caja_recibidas: caja.recibidas||0, caja_pendientes: caja.pendientes||0,
       remisiones: remisiones.remisiones||[],
       diesel: diesel.diesel||[],
-      cargas: cargas.cargas||[]
+      cargas: cargas.cargas||[], cambiosViaje: admin.cambiosViaje === true,
     };
     document.getElementById('globalLoading').style.display = 'none';
     renderDashboard();
@@ -867,6 +882,8 @@ function viajesFiltrados(){
   const operador = document.getElementById('filtroViajeOperador').value;
   const q = (document.getElementById('searchInput').value||'').toLowerCase();
   return DATA.viajes.filter(v=>{
+    if (estado==='cancelado' && !v.cancelado) return false;
+    if (estado && estado!=='cancelado' && v.cancelado) return false;
     if (estado==='conf' && v.confirmado!=='si') return false;
     if (estado==='pend' && (v.confirmado==='si' || !v.operador)) return false;
     if (estado==='sinop' && v.operador) return false;
@@ -882,11 +899,23 @@ function renderViajes(){
   const pageRows = rows.slice(start, start+PAGE_SIZE);
 
   document.getElementById('lista-viajes').innerHTML = pageRows.length===0
-    ? `<tr><td colspan="7" style="text-align:center; color:var(--text-muted); padding:40px;">No hay viajes que coincidan.</td></tr>`
+    ? `<tr><td colspan="10" style="text-align:center; color:var(--text-muted); padding:40px;">No hay viajes que coincidan.</td></tr>`
     : pageRows.map(v=>{
-      const badge = v.confirmado==='si' ? '<span class="badge green">✅ Confirmado</span>'
+      const badge = v.cancelado ? '<span class="badge red">Cancelado</span>'
+        : v.confirmado==='si' ? '<span class="badge green">✅ Confirmado</span>'
         : !v.operador ? '<span class="badge red">❌ Sin operador</span>'
         : '<span class="badge orange">⏳ Pendiente</span>';
+      const statusLabels = { pending: 'Pendiente', sent: 'Enviado', delivered: 'Entregado', read: 'Leído', failed: 'Fallido', historical: 'Sin seguimiento' };
+      const photos = DATA.remisiones.filter(r => v.folio && r.viajeFolio
+        ? v.folio === r.viajeFolio
+        : String(r.viaje) === String(v.idx) && r.operador === v.operador && r.fechaViaje === v.fecha)
+        .flatMap(r => (r.fotos || '').split('|').filter(Boolean));
+      const proofs = tripPhotoLinks(photos);
+      const controls = DATA.cambiosViaje && !v.cancelado
+        ? `<button type="button" data-trip-action="edit" data-trip-id="${esc(v.idx)}">Editar</button>
+           <button type="button" data-trip-action="cancel" data-trip-id="${esc(v.idx)}">Cancelar viaje</button>` : '';
+      const retry = DATA.cambiosViaje && v.aviso?.status === 'failed'
+        ? `<button type="button" data-trip-action="retry" data-trip-id="${esc(v.idx)}">Reintentar aviso</button>` : '';
       return `<tr>
         <td class="cell-muted">#${esc(v.idx)}</td>
         <td>${esc(v.fecha)}</td>
@@ -895,12 +924,69 @@ function renderViajes(){
         <td>${esc(v.hora)||'—'}</td>
         <td>${v.operador ? esc(v.operador) : '<span class="cell-muted">Sin asignar</span>'}</td>
         <td>${badge}</td>
+        <td>${esc(statusLabels[v.aviso?.status] || 'Sin seguimiento')}</td>
+        <td>${proofs || '—'}</td>
+        <td>${controls} ${retry}</td>
       </tr>`;
     }).join('');
 
   renderPagination('pagViajes', rows.length, pageViajes, p=>{ pageViajes=p; renderViajes(); });
 }
 ['filtroViajeEstado','filtroViajeOperador'].forEach(id=>document.getElementById(id).addEventListener('change', ()=>{ pageViajes=1; renderViajes(); }));
+
+function tripPhotoLinks(ids) {
+  return ids.map((id, i) => `<a class="badge blue" href="/api/admin/foto?id=${encodeURIComponent(id)}" target="_blank" rel="noopener">Foto ${i+1}</a>`).join(' ');
+}
+
+const editDialog = document.getElementById('editarViaje');
+const editForm = document.getElementById('editarViajeForm');
+let editingTrip;
+async function changeTrip(path, payload) {
+  const response = await fetch('/api/admin/viaje/' + path, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+  });
+  const result = await response.json();
+  if (!result.ok) throw new Error(result.error || 'No se pudo completar la operación.');
+  await cargarDatos();
+}
+document.getElementById('lista-viajes').addEventListener('click', async event => {
+  const button = event.target.closest('[data-trip-action]');
+  if (!button) return;
+  const trip = DATA.viajes.find(item => String(item.idx) === button.dataset.tripId);
+  if (!trip) return;
+  if (button.dataset.tripAction === 'edit') {
+    editingTrip = trip;
+    for (const field of ['fecha', 'cliente', 'destino', 'hora']) editForm.elements[field].value = trip[field] || '';
+    const names = [...new Set(DATA.operadores.map(op => op.nombre))];
+    editForm.elements.operador.replaceChildren(new Option('Sin operador', ''), ...names.map(name => new Option(name, name)));
+    editForm.elements.operador.value = trip.operador || '';
+    editDialog.showModal();
+    return;
+  }
+  button.disabled = true;
+  try {
+    if (button.dataset.tripAction === 'retry') {
+      await changeTrip('reintentar', { idx: trip.idx });
+      toast('Reintento programado.', 'ok');
+    } else if (confirm('¿Cancelar el viaje #' + trip.idx + ' y avisar al operador?')) {
+      await changeTrip('actualizar', { idx: trip.idx, original: trip, cancelar: true });
+      toast('Viaje cancelado. Aviso en cola.', 'ok');
+    }
+  } catch (error) { toast(error.message, 'error'); }
+  finally { button.disabled = false; }
+});
+document.getElementById('cerrarEdicionViaje').addEventListener('click', () => editDialog.close());
+editForm.addEventListener('submit', async event => {
+  event.preventDefault();
+  const button = editForm.querySelector('[type=submit]');
+  button.disabled = true;
+  try {
+    await changeTrip('actualizar', { idx: editingTrip.idx, original: editingTrip, cambios: Object.fromEntries(new FormData(editForm)) });
+    editDialog.close();
+    toast('Cambios guardados.', 'ok');
+  } catch (error) { toast(error.message, 'error'); }
+  finally { button.disabled = false; }
+});
 
 /* ---------- OPERADORES ---------- */
 function renderOperadores(){

@@ -51,6 +51,8 @@ function createWhatsApp(env, sendUpdate, storage) {
       const subcode = Number(data.error?.error_subcode) || 0;
       throw Object.assign(new Error('WhatsApp mensajes HTTP ' + response.status), { code: `WA_${response.status}_${code}_${subcode}` });
     }
+    const data = await response.json();
+    return data.messages?.[0]?.id;
   }
 
   async function sendText(phone, text, options = {}) {
@@ -58,10 +60,11 @@ function createWhatsApp(env, sendUpdate, storage) {
       .filter(item => item.callback_data);
     const title = (label, size) => Array.from(label).slice(0, size).join('');
     if (!choices.length || Array.from(text).length > 1024) {
+      let messageId;
       for (let start = 0; start < text.length; start += 2000) {
-        await send(phone, { type: 'text', text: { body: text.slice(start, start + 2000) } });
+        messageId = await send(phone, { type: 'text', text: { body: text.slice(start, start + 2000) } });
       }
-      if (!choices.length) return;
+      if (!choices.length) return messageId;
       text = 'Selecciona una opción.';
     }
     if (choices.length <= 3) {
@@ -83,60 +86,85 @@ function createWhatsApp(env, sendUpdate, storage) {
     }
   }
 
-  async function assignment(chat, trip) {
+  const definitions = {
+    assigned: {
+      name: env.WHATSAPP_TRIP_TEMPLATE,
+      intro: 'Transportes Regis te asignó el viaje',
+      prompt: 'Confirma que recibiste la asignación.',
+    },
+    updated: {
+      name: 'regis_viaje_actualizado_v1',
+      intro: 'Transportes Regis actualizó el viaje',
+      prompt: 'Consulta los datos actualizados en Mis viajes.',
+    },
+    cancelled: {
+      name: 'regis_viaje_cancelado_v1',
+      intro: 'Transportes Regis canceló tu asignación al viaje',
+      prompt: 'Consulta Mis viajes para ver tus asignaciones vigentes.',
+    },
+  };
+  const approved = new Set();
+  const templateStatus = new Map();
+  const language = env.WHATSAPP_TEMPLATE_LOCALE || 'es_MX';
+  const details = '\nDestino: {{2}}\nFecha: {{3}}\nHora: {{4}}\nCliente: {{5}}\n';
+  const sample = ['42', 'León, Gto.', '02/12/2026', '08:00', 'Cliente de ejemplo'];
+
+  async function assignment(chat, trip, kind = 'assigned') {
     const phone = active && byChat.get(String(chat));
     if (!phone) return false;
     const { id, destination, date, time, client } = trip;
+    const definition = definitions[kind];
     const stamp = Math.max(windows.get(phone) || 0, await storage?.readState('window-' + phone) || 0);
     if (Date.now() - stamp < 24 * 60 * 60 * 1000) {
-      await sendText(phone, '🚛 Viaje #' + id + '\n📍 ' + destination + '\n📅 ' + date +
-        '\n🕐 ' + time + '\n🏭 ' + client, { reply_markup: { inline_keyboard: [[
-        { text: 'Confirmar viaje', callback_data: 'elegir_viaje_' + id },
-      ]] } });
-    } else {
-      if (env.WHATSAPP_TRIP_TEMPLATE === 'unused_in_operator_pilot' || (env.WHATSAPP_WABA_ID && !tripTemplateApproved)) return false;
-      await send(phone, { type: 'template', template: {
-        name: env.WHATSAPP_TRIP_TEMPLATE, language: { code: env.WHATSAPP_TEMPLATE_LOCALE || 'es_MX' },
-        components: [
-          { type: 'body', parameters: [id, destination, date, time, client].map(value =>
-            ({ type: 'text', text: String(value).replace(/\s+/g, ' ').trim() || 'Por confirmar' })) },
-          { type: 'button', sub_type: 'quick_reply', index: '0', parameters: [
-            { type: 'payload', payload: 'elegir_viaje_' + id },
-          ] },
-        ],
-      } });
+      const body = definition.intro + ' #' + id + '\n📍 ' + destination + (kind === 'cancelled' ? '' :
+        '\n📅 ' + date + '\n🕐 ' + time + '\n🏭 ' + client);
+      const button = kind === 'assigned'
+        ? { text: 'Confirmar viaje', callback_data: 'elegir_viaje_' + id }
+        : { text: 'Mis viajes', callback_data: 'mis_viajes' };
+      return sendText(phone, body, { reply_markup: { inline_keyboard: [[button]] } });
     }
-    return true;
+    if (!definition.name || definition.name === 'unused_in_operator_pilot' ||
+        (env.WHATSAPP_WABA_ID && !approved.has(kind))) return false;
+    const values = kind === 'cancelled' ? [id, destination] : [id, destination, date, time, client];
+    const components = [{ type: 'body', parameters: values.map(value =>
+      ({ type: 'text', text: String(value || '').replace(/\s+/g, ' ').trim() || 'Por confirmar' })) }];
+    if (kind === 'assigned') {
+      components.push({ type: 'button', sub_type: 'quick_reply', index: '0', parameters: [
+        { type: 'payload', payload: 'elegir_viaje_' + id },
+      ] });
+    }
+    return send(phone, { type: 'template', template: { name: definition.name, language: { code: language }, components } });
   }
 
-  let tripTemplateApproved = false;
-  let templateStatus;
   async function checkTripTemplate() {
     if (!/^\d+$/.test(env.WHATSAPP_WABA_ID || '')) return;
-    const name = env.WHATSAPP_TRIP_TEMPLATE;
-    const language = env.WHATSAPP_TEMPLATE_LOCALE || 'es_MX';
     const endpoint = base + env.WHATSAPP_WABA_ID + '/message_templates';
-    const query = new URLSearchParams({ name, fields: 'name,status,language,category' });
     async function request(url, options = {}) {
       const response = await fetch(url, { ...options, headers: { ...headers, 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(12000) });
       const data = await response.json();
       if (!response.ok) throw new Error('Meta plantillas HTTP ' + response.status + ' código ' + (Number(data.error?.code) || 0));
       return data;
     }
-    const templates = await request(endpoint + '?' + query);
-    const found = templates.data?.find(template => template.name === name && template.language === language);
-    const result = found || await request(endpoint, { method: 'POST', body: JSON.stringify({
-      name, language, category: 'UTILITY',
-      components: [
-        { type: 'BODY', text: 'Transportes Regis te asignó el viaje #{{1}}.\nDestino: {{2}}\nFecha: {{3}}\nHora: {{4}}\nCliente: {{5}}\nConfirma que recibiste la asignación.',
-          example: { body_text: [['42', 'León, Gto.', '02/12/2026', '08:00', 'Cliente de ejemplo']] } },
-        { type: 'BUTTONS', buttons: [{ type: 'QUICK_REPLY', text: 'Confirmar viaje' }] },
-      ],
-    }) });
-    tripTemplateApproved = result.status === 'APPROVED' && result.category === 'UTILITY';
-    const next = String(result.status || 'SIN_ESTADO').replace(/[^A-Z_]/g, '');
-    if (next !== templateStatus) console.log('Plantilla de aviso de viaje:', next);
-    templateStatus = next;
+
+    for (const [kind, definition] of Object.entries(definitions)) {
+      const { name, intro, prompt } = definition;
+      const query = new URLSearchParams({ name, fields: 'name,status,language,category' });
+      const templates = await request(endpoint + '?' + query);
+      const found = templates.data?.find(template => template.name === name && template.language === language);
+      const components = [{
+        type: 'BODY', text: intro + ' #{{1}}.' + (kind === 'cancelled' ? '\nDestino: {{2}}\n' : details) + prompt,
+        example: { body_text: [kind === 'cancelled' ? sample.slice(0, 2) : sample] },
+      }];
+      if (kind === 'assigned') components.push({ type: 'BUTTONS', buttons: [{ type: 'QUICK_REPLY', text: 'Confirmar viaje' }] });
+      const result = found || await request(endpoint, { method: 'POST', body: JSON.stringify({
+        name, language, category: 'UTILITY', components,
+      }) });
+      if (result.status === 'APPROVED' && result.category === 'UTILITY') approved.add(kind);
+      else approved.delete(kind);
+      const next = String(result.status || 'SIN_ESTADO').replace(/[^A-Z_]/g, '');
+      if (next !== templateStatus.get(kind)) console.log('Plantilla de viaje', name + ':', next);
+      templateStatus.set(kind, next);
+    }
   }
 
   async function download(id) {
@@ -166,6 +194,17 @@ function createWhatsApp(env, sendUpdate, storage) {
         for (const entry of req.body.entry || []) {
           for (const change of entry.changes || []) {
             if (String(change.value?.metadata?.phone_number_id) !== env.WHATSAPP_PHONE_ID) continue;
+            if (env.WHATSAPP_TRIP_NOTICES === 'true') {
+              for (const status of change.value.statuses || []) {
+                if (typeof status.id !== 'string' || !['sent', 'delivered', 'read', 'failed'].includes(status.status)) continue;
+                const key = 'delivery-' + status.id;
+                const existing = await storage.readState(key);
+                const rank = { sent: 1, failed: 2, delivered: 3, read: 4 };
+                if (!existing || rank[status.status] > rank[existing.status]) {
+                  await storage.writeState(key, { status: status.status, at: Number(status.timestamp) * 1000 || Date.now() });
+                }
+              }
+            }
             for (const message of change.value.messages || []) {
               let phone = message.from;
               if (env.WHATSAPP_PILOT_ONLY === 'true' && phone !== adminPhone && !Object.hasOwn(links, phone) && /^521\d{10}$/.test(phone)) {
