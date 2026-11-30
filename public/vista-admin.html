@@ -1321,7 +1321,9 @@ document.getElementById('btn-guardar').addEventListener('click', async ()=>{
 
 cargarDatos();
 setInterval(cargarDatos, 60000);
-if (location.hash === '#semanal') document.querySelector('.nav-item[data-tab="semanal"]').click();
+if (['#semanal', '#viajes'].includes(location.hash)) {
+  document.querySelector('.nav-item[data-tab="' + location.hash.slice(1) + '"]')?.click();
+}
 </script>
 </body>
 </html>

@@ -9,6 +9,7 @@ const { randomUUID } = require('node:crypto');
 const { createWhatsApp, createStorage, equal, isPng } = require('./channels');
 const { startTripNotices, noticeForTrip, requestNoticeRetry } = require('./trip-notices');
 const { adminWhatsApp } = require('./whatsapp-admin');
+const { dashboardDevice } = require('./dashboard-device');
 const dashboard   = require('./dashboard');
 const vale        = require('./vale');
 const { importarExcel, detectarTipo, importarRendimientos, fDif, fRend } = require('./importarExcel');
@@ -37,9 +38,13 @@ if (process.env.NODE_ENV === 'production' && !process.env.BOT_DATA_DIR) {
   throw new Error('Configura BOT_DATA_DIR en el volumen persistente');
 }
 const panelUrl = () => WEBHOOK_URL ? new URL('/dashboard#semanal', WEBHOOK_URL).href : '';
-const users = JSON.parse(process.env.DASHBOARD_USERS || '{}');
-if (!users || Array.isArray(users) || Object.entries(users).length === 0 ||
-    Object.entries(users).some(([name, password]) => !/^[a-zA-Z0-9_.-]+$/.test(name) || typeof password !== 'string' || password.length < 16)) {
+const deviceKey = process.env.DASHBOARD_DEVICE_KEY;
+const users = deviceKey ? {} : JSON.parse(process.env.DASHBOARD_USERS || '{}');
+if (deviceKey && (!/^[A-Za-z0-9_-]{43,}$/.test(deviceKey) || !process.env.BOT_DATA_DIR || !WEBHOOK_URL)) {
+  throw new Error('Acceso de navegador incompleto');
+}
+if (!deviceKey && (!users || Array.isArray(users) || Object.entries(users).length === 0 ||
+    Object.entries(users).some(([name, password]) => !/^[a-zA-Z0-9_.-]+$/.test(name) || typeof password !== 'string' || password.length < 16))) {
   throw new Error('Configura cuentas individuales en DASHBOARD_USERS');
 }
 const telegram = new TelegramBot(TOKEN, { webHook: false });
@@ -187,6 +192,11 @@ app.post('/webhooks/telegram', async (req, res) => {
   }
 });
 
+const deviceAuthorized = deviceKey && dashboardDevice(app, {
+  storage, equal, key: deviceKey, origin: new URL(WEBHOOK_URL).origin,
+  enrollment: process.env.DASHBOARD_DEVICE_ENROLLMENT,
+  expires: Number(process.env.DASHBOARD_DEVICE_EXPIRES) || 0,
+});
 app.use(['/dashboard', '/vista-admin.html', '/api/admin'], (req, res, next) => {
   res.set('Cache-Control', 'private, no-store');
   res.set('Referrer-Policy', 'no-referrer');
@@ -195,8 +205,12 @@ app.use(['/dashboard', '/vista-admin.html', '/api/admin'], (req, res, next) => {
   const separator = credentials.indexOf(':');
   const user = credentials.slice(0, separator);
   const password = credentials.slice(separator + 1);
-  if (separator < 1 || !Object.hasOwn(users, user) || typeof users[user] !== 'string' ||
-      users[user].length < 16 || !equal(users[user], password)) {
+  if (deviceAuthorized && !deviceAuthorized(req)) {
+    return req.path === '/' && !req.originalUrl.startsWith('/api/')
+      ? res.redirect('/dashboard/acceso') : res.sendStatus(403);
+  }
+  if (!deviceAuthorized && (separator < 1 || !Object.hasOwn(users, user) || typeof users[user] !== 'string' ||
+      users[user].length < 16 || !equal(users[user], password))) {
     return res.set('WWW-Authenticate', 'Basic realm="Transportes Regis", charset="UTF-8"').sendStatus(401);
   }
   if (req.method === 'POST' && (!req.is('application/json') ||
