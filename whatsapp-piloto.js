@@ -11,18 +11,20 @@ const whatsapp = createWhatsApp({
   ...process.env,
   WHATSAPP_TRIP_TEMPLATE: 'unused_in_connectivity_check',
   BOT_DATA_DIR: '/tmp',
-}, async (_chat, phone, message) => {
+}, async (chat, phone, message) => {
   const choice = message.interactive?.list_reply?.id;
   const selected = /^demo_[0-3]$/.test(choice || '') ? labels[Number(choice.at(-1))] : null;
   const text = selected
     ? selected + '. Esta es una prueba del menú. Aquí no se guardan registros.'
-    : 'Hola, soy el bot de Transportes Regis. ¿Qué necesitas?';
+    : (chat === '8688604866' || chat === '8688604867'
+      ? 'Hola, Mary. Tracto 7. ¿Qué necesitas?'
+      : 'Hola, soy el bot de Transportes Regis. ¿Qué necesitas?');
   let to = phone;
   try {
     await whatsapp.sendText(to, text, menu);
   } catch (error) {
-    if (error.graphCode !== 131030 || phone === '524622223983') throw error;
-    to = '524622223983';
+    if (error.graphCode !== 131030 || !/^521\d{10}$/.test(phone)) throw error;
+    to = '52' + phone.slice(3);
     await whatsapp.sendText(to, text, menu);
   }
   console.log('Meta aceptó el menú de prueba de Regis');
