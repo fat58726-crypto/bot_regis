@@ -29,6 +29,7 @@ const panelUrl  = () => WEBHOOK_URL ? `${WEBHOOK_URL}/dashboard?token=${DASH_TOK
 const bot = new TelegramBot(TOKEN, { webHook: false });
 const app = express();
 app.use(express.json());
+app.use(require('./panel-proxy').proxyPanel);
 app.use(express.static(path.join(__dirname, 'public')));
 app.get('/', (_req, res) => res.send('🚛 Bot Transportes Regis activo'));
 app.post(`/bot${TOKEN}`, (req, res) => { bot.processUpdate(req.body); res.sendStatus(200); });
