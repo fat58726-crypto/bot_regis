@@ -39,6 +39,15 @@ function createWhatsApp(env, sendUpdate, storage) {
   const headers = { Authorization: 'Bearer ' + env.WHATSAPP_TOKEN };
   const windows = new Map();
 
+  function registeredPhone(phone) {
+    if (typeof phone !== 'string' || !phone) return '';
+    if (phone === adminPhone || Object.hasOwn(links, phone)) return phone;
+    if (env.WHATSAPP_PILOT_ONLY !== 'true') return '';
+    const alternative = /^521\d{10}$/.test(phone) ? '52' + phone.slice(3)
+      : /^52\d{10}$/.test(phone) ? '521' + phone.slice(2) : '';
+    return alternative && (alternative === adminPhone || Object.hasOwn(links, alternative)) ? alternative : '';
+  }
+
   async function send(phone, payload) {
     const response = await fetch(base + env.WHATSAPP_PHONE_ID + '/messages', {
       method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' },
@@ -236,6 +245,9 @@ function createWhatsApp(env, sendUpdate, storage) {
             if (env.WHATSAPP_TRIP_NOTICES === 'true') {
               for (const status of change.value.statuses || []) {
                 if (typeof status.id !== 'string' || !['sent', 'delivered', 'read', 'failed'].includes(status.status)) continue;
+                if (status.status === 'failed') {
+                  console.warn('WhatsApp informó un fallo de entrega. Código:', Number(status.errors?.[0]?.code) || 0);
+                }
                 const key = 'delivery-' + status.id;
                 const existing = await storage.readState(key);
                 const rank = { sent: 1, failed: 2, delivered: 3, read: 4 };
@@ -245,16 +257,14 @@ function createWhatsApp(env, sendUpdate, storage) {
               }
             }
             for (const message of change.value.messages || []) {
-              let phone = message.from;
-              if (env.WHATSAPP_PILOT_ONLY === 'true' && phone !== adminPhone && !Object.hasOwn(links, phone) && /^521\d{10}$/.test(phone)) {
-                phone = '52' + phone.slice(3);
-              }
-              if (!message.id || (!Object.hasOwn(links, phone) && phone !== adminPhone)) continue;
-              const chat = phone === adminPhone ? 'whatsapp-admin' : String(links[phone]);
+              const phone = message.from;
+              const configuredPhone = registeredPhone(phone);
+              if (!message.id || !configuredPhone) continue;
+              const chat = configuredPhone === adminPhone ? 'whatsapp-admin' : String(links[configuredPhone]);
               const stamp = Math.min(Date.now(), Number(message.timestamp) * 1000);
-              if (Number.isFinite(stamp) && stamp > (windows.get(phone) || 0)) {
-                windows.set(phone, stamp);
-                if (env.WHATSAPP_TRIP_NOTICES === 'true') await storage.writeState('window-' + phone, stamp);
+              if (Number.isFinite(stamp) && stamp > (windows.get(configuredPhone) || 0)) {
+                windows.set(configuredPhone, stamp);
+                if (env.WHATSAPP_TRIP_NOTICES === 'true') await storage.writeState('window-' + configuredPhone, stamp);
               }
               await sendUpdate(chat, phone, message);
             }
