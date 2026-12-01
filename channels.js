@@ -136,9 +136,30 @@ function createWhatsApp(env, sendUpdate, storage) {
     return send(phone, { type: 'template', template: { name: definition.name, language: { code: language }, components } });
   }
 
+  let tokenChecked = false;
   async function checkTripTemplate() {
     if (!/^\d+$/.test(env.WHATSAPP_WABA_ID || '')) return;
     const endpoint = base + env.WHATSAPP_WABA_ID + '/message_templates';
+    if (!tokenChecked) {
+      tokenChecked = true;
+      const checks = [
+        ['número', env.WHATSAPP_PHONE_ID, 'id,display_phone_number'],
+        ['cuenta empresarial', env.WHATSAPP_WABA_ID, 'id,name'],
+      ];
+      await Promise.all(checks.map(async ([label, id, fields]) => {
+        try {
+          const result = await fetch(base + id + '?fields=' + encodeURIComponent(fields), {
+            headers, signal: AbortSignal.timeout(8000),
+          });
+          const data = await result.json();
+          const detail = result.ok ? 'acceso confirmado' :
+            'HTTP ' + result.status + ' código ' + (Number(data.error?.code) || 0) + '/' + (Number(data.error?.error_subcode) || 0);
+          console.log('Diagnóstico WhatsApp ' + label + ': ' + detail);
+        } catch (error) {
+          console.error('Diagnóstico WhatsApp ' + label + ': ' + (error.code || error.name));
+        }
+      }));
+    }
     async function request(url, options = {}) {
       const response = await fetch(url, { ...options, headers: { ...headers, 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(12000) });
       const data = await response.json();
