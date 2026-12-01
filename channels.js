@@ -137,15 +137,32 @@ function createWhatsApp(env, sendUpdate, storage) {
   }
 
   let tokenChecked = false;
+  let templateAccount = env.WHATSAPP_WABA_ID;
   async function checkTripTemplate() {
     if (!/^\d+$/.test(env.WHATSAPP_WABA_ID || '')) return;
-    const endpoint = base + env.WHATSAPP_WABA_ID + '/message_templates';
+
     if (!tokenChecked) {
       tokenChecked = true;
       const checks = [
         ['número', env.WHATSAPP_PHONE_ID, 'id,display_phone_number'],
         ['cuenta empresarial', env.WHATSAPP_WABA_ID, 'id,name'],
       ];
+      const candidate = '1602804991616398';
+      try {
+        const response = await fetch(base + candidate + '/phone_numbers?fields=id&limit=100', {
+          headers, signal: AbortSignal.timeout(8000),
+        });
+        const result = await response.json();
+        if (response.ok && result.data?.some(phone => String(phone.id) === env.WHATSAPP_PHONE_ID)) {
+          templateAccount = candidate;
+          console.log('Diagnóstico WhatsApp: cuenta de plantillas alternativa vinculada al número configurado');
+        } else {
+          console.log('Diagnóstico WhatsApp cuenta alternativa: HTTP ' + response.status +
+            ' código ' + (Number(result.error?.code) || 0) + '/' + (Number(result.error?.error_subcode) || 0));
+        }
+      } catch (error) {
+        console.error('Diagnóstico WhatsApp cuenta alternativa:', error.code || error.name);
+      }
       await Promise.all(checks.map(async ([label, id, fields]) => {
         try {
           const result = await fetch(base + id + '?fields=' + encodeURIComponent(fields), {
@@ -160,6 +177,7 @@ function createWhatsApp(env, sendUpdate, storage) {
         }
       }));
     }
+    const endpoint = base + templateAccount + '/message_templates';
     async function request(url, options = {}) {
       const response = await fetch(url, { ...options, headers: { ...headers, 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(12000) });
       const data = await response.json();
