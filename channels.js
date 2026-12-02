@@ -241,7 +241,13 @@ function createWhatsApp(env, sendUpdate, storage) {
       try {
         for (const entry of req.body.entry || []) {
           for (const change of entry.changes || []) {
-            if (String(change.value?.metadata?.phone_number_id) !== env.WHATSAPP_PHONE_ID) continue;
+            const isConfiguredLine = String(change.value?.metadata?.phone_number_id) === env.WHATSAPP_PHONE_ID;
+            const messageCount = Array.isArray(change.value?.messages) ? change.value.messages.length : 0;
+            if (env.WHATSAPP_PILOT_ONLY === 'true') {
+              console.log('Webhook WhatsApp recibido:', change.field === 'messages' ? 'messages' : 'otro campo',
+                'línea configurada:', isConfiguredLine, 'mensajes:', messageCount);
+            }
+            if (!isConfiguredLine) continue;
             if (env.WHATSAPP_TRIP_NOTICES === 'true') {
               for (const status of change.value.statuses || []) {
                 if (typeof status.id !== 'string' || !['sent', 'delivered', 'read', 'failed'].includes(status.status)) continue;
@@ -259,7 +265,12 @@ function createWhatsApp(env, sendUpdate, storage) {
             for (const message of change.value.messages || []) {
               const phone = message.from;
               const configuredPhone = registeredPhone(phone);
-              if (!message.id || !configuredPhone) continue;
+              if (!message.id || !configuredPhone) {
+                if (env.WHATSAPP_PILOT_ONLY === 'true') {
+                  console.log('Webhook WhatsApp omitido:', message.id ? 'remitente sin vínculo' : 'mensaje sin ID');
+                }
+                continue;
+              }
               const chat = configuredPhone === adminPhone ? 'whatsapp-admin' : String(links[configuredPhone]);
               const stamp = Math.min(Date.now(), Number(message.timestamp) * 1000);
               if (Number.isFinite(stamp) && stamp > (windows.get(configuredPhone) || 0)) {
@@ -267,6 +278,7 @@ function createWhatsApp(env, sendUpdate, storage) {
                 if (env.WHATSAPP_TRIP_NOTICES === 'true') await storage.writeState('window-' + configuredPhone, stamp);
               }
               await sendUpdate(chat, phone, message);
+              if (env.WHATSAPP_PILOT_ONLY === 'true') console.log('Webhook WhatsApp procesado para remitente vinculado');
             }
           }
         }
