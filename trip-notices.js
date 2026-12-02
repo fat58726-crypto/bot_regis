@@ -37,6 +37,8 @@ function startTripNotices({ storage, getViajes, getOperadores, whatsapp }) {
       const saved = await storage.readState('trip-notices');
       const records = Object.fromEntries(Object.entries(saved || {}).filter(([, item]) => item.trip));
       const current = new Set();
+      const candidates = new Map();
+      const ambiguous = new Set();
       const now = Date.now();
 
       for (const trip of trips) {
@@ -45,6 +47,16 @@ function startTripNotices({ storage, getViajes, getOperadores, whatsapp }) {
         if (matches.length !== 1 || !whatsapp.isLinked(matches[0].chatId)) continue;
         const chatId = String(matches[0].chatId);
         const key = digest([trip.folio || trip.idx, chatId]);
+        if (candidates.has(key)) {
+          ambiguous.add(key);
+          continue;
+        }
+        candidates.set(key, { trip, chatId });
+      }
+
+      for (const [key, { trip, chatId }] of candidates) {
+        current.add(key);
+        if (ambiguous.has(key)) continue;
         const legacyKey = digest([trip.folio || [trip.idx, trip.fecha, trip.cliente, trip.destino], chatId]);
         const details = {
           idx: String(trip.idx), operador: trip.operador, destino: trip.destino || '',
@@ -53,7 +65,6 @@ function startTripNotices({ storage, getViajes, getOperadores, whatsapp }) {
         const previous = records[key];
         const version = digest(details);
         const cancelled = trip.cancelado || false;
-        current.add(key);
         if (cancelled && !previous) continue;
         const kind = cancelled ? 'cancelled' : previous?.current === false ? 'assigned'
           : previous && previous.version !== version ? 'updated' : previous?.kind || 'assigned';
@@ -82,7 +93,8 @@ function startTripNotices({ storage, getViajes, getOperadores, whatsapp }) {
       }
 
       if (JSON.stringify(records) !== JSON.stringify(saved)) await storage.writeState('trip-notices', records);
-      for (const record of Object.values(records)) {
+      for (const [key, record] of Object.entries(records)) {
+        if (ambiguous.has(key)) continue;
         if (record.status === 'sent' && record.messageId && await storage.readState('retry-' + record.messageId)) {
           record.status = 'pending';
           record.messageId = null;
