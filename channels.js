@@ -38,6 +38,9 @@ function createWhatsApp(env, sendUpdate, storage) {
   const base = 'https://graph.facebook.com/' + env.WHATSAPP_API_VERSION + '/';
   const headers = { Authorization: 'Bearer ' + env.WHATSAPP_TOKEN };
   const windows = new Map();
+  const pricesAdId = env.WHATSAPP_PURITITOGUSTO_AD_ID;
+  const pricesReply = env.WHATSAPP_PURITITOGUSTO_PRICES_REPLY;
+  const adRepliesInFlight = new Map();
 
   function registeredPhone(phone) {
     if (typeof phone !== 'string' || !phone) return '';
@@ -264,6 +267,20 @@ function createWhatsApp(env, sendUpdate, storage) {
             }
             for (const message of change.value.messages || []) {
               const phone = message.from;
+              if (pricesAdId && pricesReply && message.id && /^[1-9]\d{7,14}$/.test(phone || '') &&
+                  message.referral?.source_type === 'ad' && message.referral.source_id === pricesAdId) {
+                const key = 'purititogusto-ad:' + message.id;
+                let reply = adRepliesInFlight.get(key);
+                if (!reply) {
+                  reply = storage.once(key, async () => {
+                    if (!await sendText(phone, pricesReply)) throw new Error('Meta no devolvió ID de la respuesta');
+                    console.log('PurititoGusto: Meta aceptó la respuesta de precios');
+                  }).finally(() => adRepliesInFlight.delete(key));
+                  adRepliesInFlight.set(key, reply);
+                }
+                await reply;
+                continue;
+              }
               const configuredPhone = registeredPhone(phone);
               if (!message.id || !configuredPhone) {
                 if (env.WHATSAPP_PILOT_ONLY === 'true') {
