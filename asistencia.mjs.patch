@@ -1,0 +1,84 @@
+diff --git a/asistencia.mjs b/asistencia.mjs
+--- a/asistencia.mjs
++++ b/asistencia.mjs
+@@ -681,6 +681,8 @@
+   )
+   const estados = db.prepare(
+-    "UPDATE avisos SET estado=? WHERE meta_id=? AND estado IN ('aceptado','entregado','leido') " +
+-    "AND (estado <> 'leido' OR ? = 'leido') AND (estado <> 'entregado' OR ? <> 'aceptado')"
++    "UPDATE avisos SET estado=? WHERE meta_id=? AND (" +
++    "(estado='aceptado' AND ? IN ('fallido','entregado','leido')) OR " +
++    "(estado='fallido' AND ? IN ('entregado','leido')) OR " +
++    "(estado='entregado' AND ?='leido'))"
+   )
+   const nombreDeMarca = db.prepare(
+@@ -778,4 +780,62 @@
+         return responder(200, estado + ' Retardos este mes: ' + retardosMes(wa, fechaLocal(Date.now()).fecha) + '.')
+       }
++      const integracion = /^\/integracion\/(pendiente|evento|entrega)$/.exec(url.pathname)
++      if (integracion) {
++        res.setHeader('Cache-Control', 'no-store')
++        const scope = env.ASISTENCIA_INTEGRACION
++        const key = env.ASISTENCIA_PILOTO_KEY
++        if (!['piloto', 'padron'].includes(scope) || !(key?.length >= 32)) return responder(404)
++        if (req.method !== 'POST') return responder(405)
++        const hash = value => createHash('sha256').update(value).digest()
++        if (!timingSafeEqual(hash(req.headers.authorization || ''), hash('Bearer ' + key))) return responder(403)
++        const chunks = []
++        let bytes = 0
++        for await (const chunk of req) {
++          bytes += chunk.length
++          if (bytes > 65536) return responder(413)
++          chunks.push(chunk)
++        }
++        let body
++        try { body = JSON.parse(Buffer.concat(chunks)) } catch { return responder(400) }
++        const reply = handled => res.writeHead(200, { 'Content-Type': 'application/json' })
++          .end(JSON.stringify({ handled }))
++        if (!body || typeof body !== 'object') return responder(400)
++        const action = integracion[1]
++        if (action === 'entrega') {
++          if (!Array.isArray(body.statuses)) return responder(400)
++          for (const item of body.statuses) {
++            const status = item && Object.hasOwn(estadosMeta, item.status) && estadosMeta[item.status]
++            if (status && typeof item.id === 'string') estados.run(status, item.id, status, status, status)
++          }
++          return reply(true)
++        }
++        const { id, from, timestamp, text, location } = body
++        const instante = Number(timestamp) * 1000
++        if (typeof id !== 'string' || !id || id.length > 256 || typeof from !== 'string' ||
++            !/^[1-9]\d{7,14}$/.test(from) || !Number.isSafeInteger(instante) ||
++            instante <= 0 || instante > Date.now() + 60000) return responder(400)
++        const sender = numeroDeMeta(from)
++        const wa = buscar.get(sender) ? sender : /^52\d{10}$/.test(sender) ? '521' + sender.slice(2) : sender
++        const profile = perfilAsistencia.get(wa)
++        const supervisor = action === 'evento' && text === 'ACTIVAR AVISOS'
++        if (supervisor) {
++          if (!env.JEFE_WA || sender !== numeroDeMeta(env.JEFE_WA)) return reply(false)
++        } else if (!profile?.activo || (scope === 'piloto' && sender !== env.ASISTENCIA_PILOTO_WA)) {
++          return reply(false)
++        }
++        if (action === 'pendiente' || location) {
++          const pendiente = entradaPendiente.get(wa)
++          const vigente = Boolean(pendiente && instante >= pendiente.solicitud &&
++            instante - pendiente.solicitud <= 300000 && Date.now() - pendiente.solicitud <= 300000)
++          if (action === 'pendiente' || !vigente) return reply(vigente)
++          if (text !== undefined || !coordenadasValidas(location.latitude, location.longitude)) return responder(400)
++        } else if (!supervisor && (typeof text !== 'string' ||
++            !/^(?:ENTRADA(?:\s+(?:[01]?\d|2[0-3])(?::[0-5]\d)?)?|SALIDA|ESTADO)$/.test(text))) {
++          return responder(400)
++        }
++        // procesar usa SQLite en una transacción y deduplica por el identificador original de Meta.
++        procesar({ id, from: wa === sender || supervisor ? sender : wa, text, instante, ubicacion: location })
++        return reply(true)
++      }
+       if (url.pathname !== '/webhook') return responder(404)
+       if (req.method === 'GET') {
+@@ -807,5 +867,5 @@
+           for (const estado of valor.statuses ?? []) {
+             const status = estadosMeta[estado.status]
+-            if (status) estados.run(status, estado.id, status, status)
++            if (status) estados.run(status, estado.id, status, status, status)
+           }
+           for (const m of valor.messages ?? []) {
