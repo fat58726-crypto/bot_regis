@@ -251,11 +251,15 @@ function createWhatsApp(env, sendUpdate, storage) {
     let pending = attendanceReplies.get(event.id);
     if (!pending) {
       pending = storage.once('asistencia-respuesta:' + event.id, async () => {
+        const linkedPhone = registeredPhone(event.from);
+        const menu = linkedPhone && linkedPhone !== adminPhone
+          ? { reply_markup: { inline_keyboard: [[{ text: 'Menú de Regis', callback_data: 'regis_menu' }]] } }
+          : undefined;
         const metaId = respuesta.tipo === 'ubicacion'
           ? await send(event.from, { type: 'interactive', interactive: {
               type: 'location_request_message', body: { text: respuesta.mensaje }, action: { name: 'send_location' },
             } })
-          : await sendText(event.from, respuesta.mensaje);
+          : await sendText(event.from, respuesta.mensaje, menu);
         if (!metaId) throw new Error('Meta no devolvió el ID de la respuesta de asistencia');
         await storage.writeState('asistencia-meta-' + metaId, 'respuesta');
         console.log('Asistencia WhatsApp: respuesta aceptada por Meta');
@@ -314,6 +318,7 @@ function createWhatsApp(env, sendUpdate, storage) {
       const signature = 'sha256=' + createHmac('sha256', env.WHATSAPP_APP_SECRET).update(req.whatsAppBody).digest('hex');
       if (!equal(req.get('x-hub-signature-256'), signature)) return res.sendStatus(403);
       try {
+        let attendanceFailed = false;
         for (const entry of req.body.entry || []) {
           for (const change of entry.changes || []) {
             const isConfiguredLine = String(change.value?.metadata?.phone_number_id) === env.WHATSAPP_PHONE_ID;
@@ -364,7 +369,15 @@ function createWhatsApp(env, sendUpdate, storage) {
                 await reply;
                 continue;
               }
-              if (change.field === 'messages' && await routeAttendance(message)) continue;
+              if (change.field === 'messages') {
+                try {
+                  if (await routeAttendance(message)) continue;
+                } catch (error) {
+                  attendanceFailed = true;
+                  console.error('Asistencia WhatsApp: fallo al procesar', error.code || error.name);
+                  continue;
+                }
+              }
               const configuredPhone = registeredPhone(phone);
               // El piloto solo consulta el estado del remitente verificado por Meta.
               if (message.id && message.type === 'text' && message.text?.body?.trim().toUpperCase() === 'ESTADO' &&
@@ -403,7 +416,7 @@ function createWhatsApp(env, sendUpdate, storage) {
             }
           }
         }
-        res.sendStatus(200);
+        res.sendStatus(attendanceFailed ? 503 : 200);
       } catch (e) {
         console.error('Webhook WhatsApp:', e.code || e.name);
         res.sendStatus(503);
