@@ -41,6 +41,7 @@ function createWhatsApp(env, sendUpdate, storage) {
   const pricesAdId = env.WHATSAPP_PURITITOGUSTO_AD_ID;
   const pricesReply = env.WHATSAPP_PURITITOGUSTO_PRICES_REPLY;
   const adRepliesInFlight = new Map();
+  const consultasEnCurso = new Map();
 
   function registeredPhone(phone) {
     if (typeof phone !== 'string' || !phone) return '';
@@ -282,6 +283,26 @@ function createWhatsApp(env, sendUpdate, storage) {
                 continue;
               }
               const configuredPhone = registeredPhone(phone);
+              // El piloto solo consulta el estado del remitente verificado por Meta.
+              if (message.id && message.type === 'text' && message.text?.body?.trim().toUpperCase() === 'ESTADO' &&
+                  /^52\d{10}$/.test(env.ASISTENCIA_PILOTO_WA || '') &&
+                  phone?.replace(/^521(?=\d{10}$)/, '52') === env.ASISTENCIA_PILOTO_WA &&
+                  env.ASISTENCIA_PILOTO_KEY?.length >= 32) {
+                let consulta = consultasEnCurso.get(message.id);
+                if (!consulta) {
+                  consulta = storage.once('asistencia-estado:' + message.id, async () => {
+                  const response = checked(await fetch('https://asistenciabot-webhook-prueba.up.railway.app/integracion/estado', {
+                    method: 'POST',
+                    headers: { Authorization: 'Bearer ' + env.ASISTENCIA_PILOTO_KEY, 'X-Remitente-WA': phone },
+                    redirect: 'error', signal: AbortSignal.timeout(8000),
+                  }), 'Consulta de asistencia');
+                  if (!await sendText(phone, await response.text())) throw new Error('Meta no confirmó la respuesta de asistencia');
+                  }).finally(() => consultasEnCurso.delete(message.id));
+                  consultasEnCurso.set(message.id, consulta);
+                }
+                await consulta;
+                continue;
+              }
               if (!message.id || !configuredPhone) {
                 if (env.WHATSAPP_PILOT_ONLY === 'true') {
                   console.log('Webhook WhatsApp omitido:', message.id ? 'remitente sin vínculo' : 'mensaje sin ID');
