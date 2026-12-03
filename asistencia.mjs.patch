@@ -1,6 +1,20 @@
 diff --git a/asistencia.mjs b/asistencia.mjs
 --- a/asistencia.mjs
 +++ b/asistencia.mjs
+@@ -259,5 +259,5 @@
+ }
+ 
+-function procesar({ id, from, text = '', instante, ubicacion }) {
++function procesar({ id, from, text = '', instante, ubicacion, avisarSupervisor = true }) {
+   const esSupervisor = Boolean(env.JEFE_WA && numeroDeMeta(from) === numeroDeMeta(env.JEFE_WA) &&
+     text.trim().toUpperCase() === 'ACTIVAR AVISOS')
+@@ -358,5 +358,5 @@
+         }
+       }
+-      if (demo || (env.WA_TOKEN && env.JEFE_WA && (plantillaActivada || ventanaAbierta(env.JEFE_WA)))) {
++      if (avisarSupervisor && (demo || (env.WA_TOKEN && env.JEFE_WA && (plantillaActivada || ventanaAbierta(env.JEFE_WA))))) {
+         const movimiento = minutos ? orden + ' con retardo de ' + minutos + ' min' : orden
+         agregarAviso.run(id + '-jefe', demo ? 'JEFE-DEMO' : env.JEFE_WA,
 @@ -681,6 +681,8 @@
    )
    const estados = db.prepare(
@@ -12,7 +26,7 @@ diff --git a/asistencia.mjs b/asistencia.mjs
 +    "(estado='entregado' AND ?='leido'))"
    )
    const nombreDeMarca = db.prepare(
-@@ -778,4 +780,62 @@
+@@ -778,4 +780,66 @@
          return responder(200, estado + ' Retardos este mes: ' + retardosMes(wa, fechaLocal(Date.now()).fecha) + '.')
        }
 +      const integracion = /^\/integracion\/(pendiente|evento|entrega)$/.exec(url.pathname)
@@ -38,6 +52,7 @@ diff --git a/asistencia.mjs b/asistencia.mjs
 +        if (!body || typeof body !== 'object') return responder(400)
 +        const action = integracion[1]
 +        if (action === 'entrega') {
++          if (!env.PHONE_NUMBER_ID || body.line !== env.PHONE_NUMBER_ID) return reply(false)
 +          if (!Array.isArray(body.statuses)) return responder(400)
 +          for (const item of body.statuses) {
 +            const status = item && Object.hasOwn(estadosMeta, item.status) && estadosMeta[item.status]
@@ -55,10 +70,12 @@ diff --git a/asistencia.mjs b/asistencia.mjs
 +        const profile = perfilAsistencia.get(wa)
 +        const supervisor = action === 'evento' && text === 'ACTIVAR AVISOS'
 +        if (supervisor) {
-+          if (!env.JEFE_WA || sender !== numeroDeMeta(env.JEFE_WA)) return reply(false)
++          if (scope === 'piloto' || !env.JEFE_WA || sender !== numeroDeMeta(env.JEFE_WA)) return reply(false)
 +        } else if (!profile?.activo || (scope === 'piloto' && sender !== env.ASISTENCIA_PILOTO_WA)) {
 +          return reply(false)
 +        }
++        if (!env.PHONE_NUMBER_ID || body.line !== env.PHONE_NUMBER_ID) return responder(409)
++        if (scope === 'piloto' && !puedeEnviar) return responder(503)
 +        if (action === 'pendiente' || location) {
 +          const pendiente = entradaPendiente.get(wa)
 +          const vigente = Boolean(pendiente && instante >= pendiente.solicitud &&
@@ -70,12 +87,13 @@ diff --git a/asistencia.mjs b/asistencia.mjs
 +          return responder(400)
 +        }
 +        // procesar usa SQLite en una transacción y deduplica por el identificador original de Meta.
-+        procesar({ id, from: wa === sender || supervisor ? sender : wa, text, instante, ubicacion: location })
++        procesar({ id, from: wa === sender || supervisor ? sender : wa, text, instante,
++          ubicacion: location, avisarSupervisor: scope === 'padron' })
 +        return reply(true)
 +      }
        if (url.pathname !== '/webhook') return responder(404)
        if (req.method === 'GET') {
-@@ -807,5 +867,5 @@
+@@ -807,5 +871,5 @@
            for (const estado of valor.statuses ?? []) {
              const status = estadosMeta[estado.status]
 -            if (status) estados.run(status, estado.id, status, status)
