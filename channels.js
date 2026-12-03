@@ -246,7 +246,7 @@ function createWhatsApp(env, sendUpdate, storage) {
   }
 
   async function attendanceReply(event, result) {
-    const { respuesta } = result;
+    const { respuesta, aviso } = result;
     if (!respuesta) return result.handled === true;
     let pending = attendanceReplies.get(event.id);
     if (!pending) {
@@ -257,8 +257,22 @@ function createWhatsApp(env, sendUpdate, storage) {
             } })
           : await sendText(event.from, respuesta.mensaje);
         if (!metaId) throw new Error('Meta no devolvió el ID de la respuesta de asistencia');
-        await storage.writeState('asistencia-meta-' + metaId, true);
+        await storage.writeState('asistencia-meta-' + metaId, 'respuesta');
         console.log('Asistencia WhatsApp: respuesta aceptada por Meta');
+        if (aviso && /^52\d{6}1786$/.test(aviso.destino)) {
+          const [nombre, movimiento, hora] = aviso.datos;
+          try {
+            const avisoId = aviso.plantilla ? await send(aviso.destino, { type: 'template', template: {
+              name: 'regis_aviso_asistencia_v1', language: { code: 'es_MX' },
+              components: [{ type: 'body', parameters: aviso.datos.map(text => ({ type: 'text', text })) }],
+            } }) : await sendText(aviso.destino, 'Transportes Regis. ' + nombre + ' registró ' + movimiento + ' · ' + hora);
+            if (!avisoId) throw new Error('Meta no devolvió el ID del aviso');
+            await storage.writeState('asistencia-meta-' + avisoId, 'aviso');
+            console.log('Asistencia WhatsApp: aviso al supervisor aceptado por Meta');
+          } catch (error) {
+            console.error('Asistencia WhatsApp: aviso al supervisor falló', error.code || error.name);
+          }
+        }
       }).finally(() => attendanceReplies.delete(event.id));
       attendanceReplies.set(event.id, pending);
     }
@@ -312,13 +326,11 @@ function createWhatsApp(env, sendUpdate, storage) {
             if (attendanceEnabled && change.field === 'messages') {
               const statuses = (change.value.statuses || []).filter(status =>
                 typeof status.id === 'string' && ['sent', 'delivered', 'read', 'failed'].includes(status.status));
-              if (env.ASISTENCIA_INTEGRACION === 'padron' && statuses.length) {
-                await attendanceRequest('entrega', { statuses: statuses.map(({ id, status }) => ({ id, status })) });
-              } else {
-                for (const status of statuses) {
-                  if (await storage.readState('asistencia-meta-' + status.id)) {
-                    console.log('Asistencia WhatsApp: estado Meta', status.status, Number(status.errors?.[0]?.code) || 0);
-                  }
+              for (const status of statuses) {
+                const tipo = await storage.readState('asistencia-meta-' + status.id);
+                if (tipo) {
+                  console.log('Asistencia WhatsApp: estado Meta', tipo === 'aviso' ? 'aviso al supervisor' : 'respuesta',
+                    status.status, Number(status.errors?.[0]?.code) || 0);
                 }
               }
             }
