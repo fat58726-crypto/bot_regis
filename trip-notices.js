@@ -27,7 +27,7 @@ async function requestNoticeRetry(storage, trip) {
   return true;
 }
 
-function startTripNotices({ storage, getViajes, getOperadores, whatsapp }) {
+function startTripNotices({ storage, getViajes, getOperadores, whatsapp, recoveryFolio }) {
   let running = false;
   async function poll() {
     if (running) return;
@@ -35,6 +35,8 @@ function startTripNotices({ storage, getViajes, getOperadores, whatsapp }) {
     try {
       const [trips, operators] = await Promise.all([getViajes(), getOperadores()]);
       const saved = await storage.readState('trip-notices');
+      const recoveryKey = recoveryFolio && 'trip-recovery-' + digest(recoveryFolio);
+      const recovering = recoveryKey && !await storage.readState(recoveryKey);
       const records = Object.fromEntries(Object.entries(saved || {}).filter(([, item]) => item.trip));
       const current = new Set();
       const candidates = new Map();
@@ -70,7 +72,7 @@ function startTripNotices({ storage, getViajes, getOperadores, whatsapp }) {
           : previous && previous.version !== version ? 'updated' : previous?.kind || 'assigned';
         const changed = !previous || previous.kind !== kind || previous.version !== version || !previous.current;
         if (changed) {
-          const baseline = !previous && (!saved || !!saved[legacyKey]?.sent);
+          const baseline = recovering || (!previous && (!saved || !!saved[legacyKey]?.sent));
           records[key] = {
             chatId, trip: details, folio: trip.folio || '', kind, version, current: true, confirmed: !cancelled && confirmed(trip),
             status: baseline || (!previous && confirmed(trip)) ? 'historical' : 'pending',
@@ -92,7 +94,16 @@ function startTripNotices({ storage, getViajes, getOperadores, whatsapp }) {
         }
       }
 
+      if (recovering) {
+        for (const [key, record] of Object.entries(records)) {
+          if (record.messageId || ambiguous.has(key) || !['pending', 'failed', 'historical'].includes(record.status)) continue;
+          const requested = record.current && record.folio === recoveryFolio && !record.confirmed && record.kind !== 'cancelled';
+          record.status = requested ? 'pending' : 'historical';
+          record.retry = 0;
+        }
+      }
       if (JSON.stringify(records) !== JSON.stringify(saved)) await storage.writeState('trip-notices', records);
+      if (recovering) await storage.writeState(recoveryKey, true);
       for (const [key, record] of Object.entries(records)) {
         if (ambiguous.has(key)) continue;
         if (record.status === 'sent' && record.messageId && await storage.readState('retry-' + record.messageId)) {
@@ -107,11 +118,10 @@ function startTripNotices({ storage, getViajes, getOperadores, whatsapp }) {
           const id = await whatsapp.assignment(record.chatId, {
             id: trip.idx, destination: trip.destino, date: trip.fecha, time: trip.hora, client: trip.cliente,
           }, record.kind);
-          if (id) {
-            record.messageId = id;
-            record.status = 'sent';
-            console.log('Meta aceptó el aviso del viaje #' + trip.idx);
-          }
+          if (!id) continue; // Volver a evaluar si el operador abre su ventana de WhatsApp.
+          record.messageId = id;
+          record.status = 'sent';
+          console.log('Meta aceptó el aviso del viaje #' + trip.idx);
         } catch (error) {
           record.status = 'failed';
           console.error('Aviso de viaje #' + trip.idx + ':', error.code || error.name);
