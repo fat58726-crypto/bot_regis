@@ -238,7 +238,7 @@ function createWhatsApp(env, sendUpdate, storage) {
     const response = checked(await fetch('https://asistenciabot-webhook-prueba.up.railway.app/integracion/' + action, {
       method: 'POST', redirect: 'error', signal: AbortSignal.timeout(8000),
       headers: { Authorization: 'Bearer ' + env.ASISTENCIA_PILOTO_KEY, 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
+      body: JSON.stringify({ ...payload, line: env.WHATSAPP_PHONE_ID }),
     }), 'Integración de asistencia');
     return (await response.json()).handled === true;
   }
@@ -246,6 +246,9 @@ function createWhatsApp(env, sendUpdate, storage) {
   async function routeAttendance(message) {
     if (!attendanceEnabled || !/^[1-9]\d{7,14}$/.test(message.from || '') ||
         typeof message.id !== 'string' || !message.id) return false;
+    if (env.ASISTENCIA_INTEGRACION === 'piloto' &&
+        (!/^52\d{6}0666$/.test(env.ASISTENCIA_PILOTO_WA || '') ||
+         message.from.replace(/^521(?=\d{10}$)/, '52') !== env.ASISTENCIA_PILOTO_WA)) return false;
     const event = { id: message.id, from: message.from, timestamp: message.timestamp };
     if (message.type === 'text' && typeof message.text?.body === 'string') {
       const text = message.text.body.trim().toUpperCase();
