@@ -1704,7 +1704,8 @@ storage.ready().then(() => app.listen(PORT, async () => {
   console.log(vale.disponible() ? `🔎 Lectura automática de vales: ACTIVA (${vale.proveedor()})` : '🔎 Lectura automática de vales: desactivada (falta ANTHROPIC_API_KEY o GEMINI_API_KEY)');
   if (pilotOnly) {
     if (process.env.WHATSAPP_TRIP_NOTICES === 'true') {
-      startTripNotices({ storage, getViajes, getOperadores, whatsapp });
+      startTripNotices({ storage, getViajes, getOperadores, whatsapp,
+        recoveryFolio: process.env.WHATSAPP_TRIP_RECOVERY_FOLIO });
     }
     return;
   }
