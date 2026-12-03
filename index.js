@@ -107,7 +107,7 @@ const whatsapp = createWhatsApp(process.env, async (chat, phone, message) => {
   const msg = { chat: { id: chat } };
   const key = 'whatsapp:' + message.id;
   const choice = message.interactive?.button_reply?.id || message.interactive?.list_reply?.id || message.button?.payload;
-  if (choice) {
+  if (choice && choice !== 'regis_menu') {
     if (!/^(cancelar|mis_viajes|confirmar_viaje|elegir_viaje_\d+|iniciar_gastos|gastos_ok|gastos_repetir|iniciar_carga|carga_ok|carga_repetir|op_diesel|dv_hoy|dv_ok|dv_repetir)$/.test(choice)) return;
     return dispatch(chat, 'callback_query', { message: msg, data: choice }, key, phone);
   }
@@ -115,8 +115,8 @@ const whatsapp = createWhatsApp(process.env, async (chat, phone, message) => {
     msg.mediaId = message.image.id;
     return dispatch(chat, 'photo', msg, key, phone);
   }
-  if (message.type !== 'text') return;
-  msg.text = message.text.body;
+  if (choice !== 'regis_menu' && message.type !== 'text') return;
+  msg.text = choice === 'regis_menu' ? 'menú' : message.text.body;
   if (/^mis viajes$/i.test(msg.text.trim())) return dispatch(chat, 'callback_query', { message: msg, data: 'mis_viajes' }, key, phone);
   if (msg.text.startsWith('/')) return;
   if (/^(hola|menú|menu)$/i.test(msg.text.trim())) {
