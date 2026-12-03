@@ -369,6 +369,18 @@ function createWhatsApp(env, sendUpdate, storage) {
                 await reply;
                 continue;
               }
+              const configuredPhone = registeredPhone(phone);
+              if (message.id && configuredPhone) {
+                const stamp = Math.min(Date.now(), Number(message.timestamp) * 1000);
+                const known = windows.get(configuredPhone) || 0;
+                if (Number.isFinite(stamp) && stamp > known) {
+                  windows.set(configuredPhone, stamp);
+                  if (env.WHATSAPP_TRIP_NOTICES === 'true') {
+                    const key = 'window-' + configuredPhone;
+                    if (stamp > (await storage.readState(key) || 0)) await storage.writeState(key, stamp);
+                  }
+                }
+              }
               if (change.field === 'messages') {
                 try {
                   if (await routeAttendance(message)) continue;
@@ -378,7 +390,6 @@ function createWhatsApp(env, sendUpdate, storage) {
                   continue;
                 }
               }
-              const configuredPhone = registeredPhone(phone);
               // El piloto solo consulta el estado del remitente verificado por Meta.
               if (message.id && message.type === 'text' && message.text?.body?.trim().toUpperCase() === 'ESTADO' &&
                   /^52\d{10}$/.test(env.ASISTENCIA_PILOTO_WA || '') &&
@@ -406,11 +417,6 @@ function createWhatsApp(env, sendUpdate, storage) {
                 continue;
               }
               const chat = configuredPhone === adminPhone ? 'whatsapp-admin' : String(links[configuredPhone]);
-              const stamp = Math.min(Date.now(), Number(message.timestamp) * 1000);
-              if (Number.isFinite(stamp) && stamp > (windows.get(configuredPhone) || 0)) {
-                windows.set(configuredPhone, stamp);
-                if (env.WHATSAPP_TRIP_NOTICES === 'true') await storage.writeState('window-' + configuredPhone, stamp);
-              }
               await sendUpdate(chat, phone, message);
               if (env.WHATSAPP_PILOT_ONLY === 'true') console.log('Webhook WhatsApp procesado para remitente vinculado');
             }
