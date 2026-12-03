@@ -1,7 +1,7 @@
 diff --git a/asistencia.mjs b/asistencia.mjs
 --- a/asistencia.mjs
 +++ b/asistencia.mjs
-@@ -185,4 +185,10 @@
+@@ -185,4 +185,14 @@
    'INSERT INTO avisos(id, destino, tipo, mensaje) VALUES (?, ?, ?, ?)'
  )
 +const guardarRespuestaRegis = db.prepare(
@@ -10,39 +10,70 @@ diff --git a/asistencia.mjs b/asistencia.mjs
 +const respuestaRegis = db.prepare(
 +  "SELECT tipo, mensaje FROM avisos WHERE id=? AND destino=? AND estado='por_regis'"
 +)
++const avisoRegis = db.prepare(
++  "SELECT destino, mensaje FROM avisos WHERE id=? AND tipo='jefe' AND estado='por_regis'"
++)
++const supervisorRegis = numero => /^52\d{6}1786$/.test(numeroDeMeta(numero || ''))
  
  const ventanaSupervisor = db.prepare('SELECT hasta FROM ventanas_supervisor WHERE wa=?')
-@@ -259,5 +265,5 @@
+@@ -193,4 +203,5 @@
+ const numeroDeMeta = wa => wa.replace(/^521(?=\d{10}$)/, '52')
+ const ventanaAbierta = wa => (ventanaSupervisor.get(wa)?.hasta ?? 0) > Date.now()
++const ventanaDeRegis = () => 'regis:' + numeroDeMeta(env.JEFE_WA || '')
+ const plantillaActivada = Boolean(env.PLANTILLA && env.IDIOMA)
+ 
+@@ -259,5 +270,5 @@
  }
  
 -function procesar({ id, from, text = '', instante, ubicacion }) {
 +function procesar({ id, from, text = '', instante, ubicacion, avisarSupervisor = true, responderPorRegis = false }) {
    const esSupervisor = Boolean(env.JEFE_WA && numeroDeMeta(from) === numeroDeMeta(env.JEFE_WA) &&
      text.trim().toUpperCase() === 'ACTIVAR AVISOS')
-@@ -275,4 +281,8 @@
+@@ -274,5 +285,9 @@
+   const requiereUbicacion = Boolean(zonaEntrada && perfil && (perfil.entrada || tieneTurnos.get(wa)))
    if (ubicacion && !requiereUbicacion) return 'Ubicación no solicitada.'
-   const destino = perfil || wa === env.TEST_EMPLOYEE_WA ? numeroDeMeta(from) : from
+-  const destino = perfil || wa === env.TEST_EMPLOYEE_WA ? numeroDeMeta(from) : from
++  const destino = responderPorRegis || perfil || wa === env.TEST_EMPLOYEE_WA ? numeroDeMeta(from) : from
 +  function responder(tipo, mensaje) {
 +    if (responderPorRegis) guardarRespuestaRegis.run(id + '-respuesta', destino, tipo, mensaje)
 +    else if (demo || env.WA_TOKEN) agregarAviso.run(id + '-respuesta', destino, tipo, mensaje)
 +  }
    db.exec('BEGIN IMMEDIATE')
    try {
-@@ -303,5 +313,5 @@
+@@ -284,5 +299,10 @@
+       const ahora = Date.now()
+       const hasta = Math.min(instante, ahora) + 86400000
+-      if (hasta > ahora && env.WA_TOKEN) {
++      if (hasta > ahora && responderPorRegis) {
++        actualizarVentana.run(ventanaDeRegis(), hasta)
++        responder('personal', env.ASISTENCIA_PLANTILLA_REGIS === 'true'
++          ? 'Avisos activados. Recibirás las nuevas checadas por este chat.'
++          : 'Avisos activados. Recibirás las nuevas checadas por este chat durante las próximas 24 horas.')
++      } else if (hasta > ahora && env.WA_TOKEN) {
+         actualizarVentana.run(env.JEFE_WA, hasta)
+         agregarAviso.run(id + '-supervisor', env.JEFE_WA, 'personal',
+@@ -303,5 +323,5 @@
        }
        if (respuesta) {
 -        if (env.WA_TOKEN) agregarAviso.run(id + '-respuesta', destino, 'personal', respuesta)
 +        responder('personal', respuesta)
          db.exec('COMMIT')
          return respuesta
-@@ -358,5 +368,5 @@
+@@ -358,6 +378,11 @@
          }
        }
 -      if (demo || (env.WA_TOKEN && env.JEFE_WA && (plantillaActivada || ventanaAbierta(env.JEFE_WA)))) {
-+      if (avisarSupervisor && (demo || (env.WA_TOKEN && env.JEFE_WA && (plantillaActivada || ventanaAbierta(env.JEFE_WA))))) {
-         const movimiento = minutos ? orden + ' con retardo de ' + minutos + ' min' : orden
+-        const movimiento = minutos ? orden + ' con retardo de ' + minutos + ' min' : orden
++      const movimiento = minutos ? orden + ' con retardo de ' + minutos + ' min' : orden
++      if (responderPorRegis && avisarSupervisor && supervisorRegis(env.JEFE_WA) &&
++          (ventanaAbierta(ventanaDeRegis()) || (env.ASISTENCIA_PLANTILLA_REGIS === 'true' && ventanaSupervisor.get(ventanaDeRegis())))) {
++        guardarRespuestaRegis.run(id + '-jefe', numeroDeMeta(env.JEFE_WA), 'jefe',
++          JSON.stringify([perfil?.nombre || sinNombre, movimiento, hora(instante)]))
++      } else if (!responderPorRegis && avisarSupervisor &&
++          (demo || (env.WA_TOKEN && env.JEFE_WA && (plantillaActivada || ventanaAbierta(env.JEFE_WA))))) {
          agregarAviso.run(id + '-jefe', demo ? 'JEFE-DEMO' : env.JEFE_WA,
-@@ -367,7 +377,5 @@
+           'jefe', JSON.stringify([perfil?.nombre || sinNombre, movimiento, hora(instante)]))
+@@ -367,7 +392,5 @@
        respuestas.consultar += ' Retardos este mes: ' + retardosMes(wa, fechaLocal(instante).fecha) + '.'
      }
 -    if (demo || env.WA_TOKEN) {
@@ -51,7 +82,7 @@ diff --git a/asistencia.mjs b/asistencia.mjs
 +    responder(accion === 'solicitarUbicacion' ? 'ubicacion' : 'personal', respuestas[accion])
      db.exec('COMMIT')
      return respuestas[accion]
-@@ -681,6 +689,8 @@
+@@ -681,6 +704,8 @@
    )
    const estados = db.prepare(
 -    "UPDATE avisos SET estado=? WHERE meta_id=? AND estado IN ('aceptado','entregado','leido') " +
@@ -62,7 +93,7 @@ diff --git a/asistencia.mjs b/asistencia.mjs
 +    "(estado='entregado' AND ?='leido'))"
    )
    const nombreDeMarca = db.prepare(
-@@ -778,4 +788,68 @@
+@@ -778,4 +803,73 @@
          return responder(200, estado + ' Retardos este mes: ' + retardosMes(wa, fechaLocal(Date.now()).fecha) + '.')
        }
 +      const integracion = /^\/integracion\/(pendiente|evento|entrega)$/.exec(url.pathname)
@@ -83,8 +114,8 @@ diff --git a/asistencia.mjs b/asistencia.mjs
 +        }
 +        let body
 +        try { body = JSON.parse(Buffer.concat(chunks)) } catch { return responder(400) }
-+        const reply = (handled, respuesta) => res.writeHead(200, { 'Content-Type': 'application/json' })
-+          .end(JSON.stringify({ handled, respuesta }))
++        const reply = (handled, respuesta, aviso) => res.writeHead(200, { 'Content-Type': 'application/json' })
++          .end(JSON.stringify({ handled, respuesta, aviso }))
 +        if (!body || typeof body !== 'object') return responder(400)
 +        const action = integracion[1]
 +        if (action === 'entrega') {
@@ -106,14 +137,19 @@ diff --git a/asistencia.mjs b/asistencia.mjs
 +        const profile = perfilAsistencia.get(wa)
 +        const supervisor = action === 'evento' && text === 'ACTIVAR AVISOS'
 +        if (supervisor) {
-+          if (scope === 'piloto' || !env.JEFE_WA || sender !== numeroDeMeta(env.JEFE_WA)) return reply(false)
++          if (scope === 'piloto' || !supervisorRegis(env.JEFE_WA) || sender !== numeroDeMeta(env.JEFE_WA)) return reply(false)
 +        } else if (!profile?.activo || (scope === 'piloto' && sender !== env.ASISTENCIA_PILOTO_WA)) {
 +          return reply(false)
 +        }
-+        if (scope === 'padron' && (!env.PHONE_NUMBER_ID || body.line !== env.PHONE_NUMBER_ID)) return responder(409)
-+        const viaRegis = scope === 'piloto'
-+        const previa = viaRegis ? respuestaRegis.get(id + '-respuesta', sender) : null
-+        if (previa) return reply(true, previa)
++        const contestar = respuesta => {
++          const aviso = scope === 'padron' && supervisorRegis(env.JEFE_WA) && avisoRegis.get(id + '-jefe')
++          if (!aviso || aviso.destino !== numeroDeMeta(env.JEFE_WA)) return reply(true, respuesta)
++          const plantilla = env.ASISTENCIA_PLANTILLA_REGIS === 'true'
++          if (!plantilla && !ventanaAbierta(ventanaDeRegis())) return reply(true, respuesta)
++          return reply(true, respuesta, { destino: aviso.destino, datos: JSON.parse(aviso.mensaje), plantilla })
++        }
++        const previa = respuestaRegis.get(id + '-respuesta', sender)
++        if (previa) return contestar(previa)
 +        if (action === 'pendiente' || location) {
 +          const pendiente = entradaPendiente.get(wa)
 +          const vigente = Boolean(pendiente && instante >= pendiente.solicitud &&
@@ -126,12 +162,12 @@ diff --git a/asistencia.mjs b/asistencia.mjs
 +        }
 +        // procesar usa SQLite en una transacción y deduplica por el identificador original de Meta.
 +        procesar({ id, from: wa === sender || supervisor ? sender : wa, text, instante,
-+          ubicacion: location, avisarSupervisor: !viaRegis, responderPorRegis: viaRegis })
-+        return reply(true, viaRegis ? respuestaRegis.get(id + '-respuesta', sender) : undefined)
++          ubicacion: location, avisarSupervisor: scope === 'padron', responderPorRegis: true })
++        return contestar(respuestaRegis.get(id + '-respuesta', sender))
 +      }
        if (url.pathname !== '/webhook') return responder(404)
        if (req.method === 'GET') {
-@@ -807,5 +881,5 @@
+@@ -807,5 +901,5 @@
            for (const estado of valor.statuses ?? []) {
              const status = estadosMeta[estado.status]
 -            if (status) estados.run(status, estado.id, status, status)
