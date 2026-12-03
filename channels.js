@@ -232,6 +232,35 @@ function createWhatsApp(env, sendUpdate, storage) {
     return Buffer.from(await response.arrayBuffer());
   }
 
+  const attendanceEnabled = ['piloto', 'padron'].includes(env.ASISTENCIA_INTEGRACION);
+  async function attendanceRequest(action, payload) {
+    if (!(env.ASISTENCIA_PILOTO_KEY?.length >= 32)) throw new Error('Falta la clave de asistencia');
+    const response = checked(await fetch('https://asistenciabot-webhook-prueba.up.railway.app/integracion/' + action, {
+      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(8000),
+      headers: { Authorization: 'Bearer ' + env.ASISTENCIA_PILOTO_KEY, 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }), 'Integración de asistencia');
+    return (await response.json()).handled === true;
+  }
+
+  async function routeAttendance(message) {
+    if (!attendanceEnabled || !/^[1-9]\d{7,14}$/.test(message.from || '') ||
+        typeof message.id !== 'string' || !message.id) return false;
+    const event = { id: message.id, from: message.from, timestamp: message.timestamp };
+    if (message.type === 'text' && typeof message.text?.body === 'string') {
+      const text = message.text.body.trim().toUpperCase();
+      if (!/^(?:ENTRADA(?:\s+(?:[01]?\d|2[0-3])(?::[0-5]\d)?)?|SALIDA|ESTADO|ACTIVAR AVISOS)$/.test(text)) return false;
+      return attendanceRequest('evento', { ...event, text });
+    }
+    if (message.type !== 'location') return false;
+    const { latitude, longitude } = message.location || {};
+    if (!Number.isFinite(latitude) || Math.abs(latitude) > 90 ||
+        !Number.isFinite(longitude) || Math.abs(longitude) > 180) return false;
+    // La consulta no contiene coordenadas. El servicio vuelve a validar la vigencia al registrar.
+    if (!await attendanceRequest('pendiente', event)) return false;
+    return attendanceRequest('evento', { ...event, location: { latitude, longitude } });
+  }
+
   function register(app) {
     if (!active) return;
     app.get('/webhooks/whatsapp', (req, res) => {
@@ -252,6 +281,11 @@ function createWhatsApp(env, sendUpdate, storage) {
                 'línea configurada:', isConfiguredLine, 'mensajes:', messageCount);
             }
             if (!isConfiguredLine) continue;
+            if (attendanceEnabled && change.field === 'messages') {
+              const statuses = (change.value.statuses || []).filter(status =>
+                typeof status.id === 'string' && ['sent', 'delivered', 'read', 'failed'].includes(status.status));
+              if (statuses.length) await attendanceRequest('entrega', { statuses: statuses.map(({ id, status }) => ({ id, status })) });
+            }
             if (env.WHATSAPP_TRIP_NOTICES === 'true') {
               for (const status of change.value.statuses || []) {
                 if (typeof status.id !== 'string' || !['sent', 'delivered', 'read', 'failed'].includes(status.status)) continue;
@@ -282,6 +316,7 @@ function createWhatsApp(env, sendUpdate, storage) {
                 await reply;
                 continue;
               }
+              if (change.field === 'messages' && await routeAttendance(message)) continue;
               const configuredPhone = registeredPhone(phone);
               // El piloto solo consulta el estado del remitente verificado por Meta.
               if (message.id && message.type === 'text' && message.text?.body?.trim().toUpperCase() === 'ESTADO' &&
