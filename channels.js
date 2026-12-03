@@ -233,14 +233,37 @@ function createWhatsApp(env, sendUpdate, storage) {
   }
 
   const attendanceEnabled = ['piloto', 'padron'].includes(env.ASISTENCIA_INTEGRACION);
+  const attendanceReplies = new Map();
   async function attendanceRequest(action, payload) {
     if (!(env.ASISTENCIA_PILOTO_KEY?.length >= 32)) throw new Error('Falta la clave de asistencia');
-    const response = checked(await fetch('https://asistenciabot-webhook-prueba.up.railway.app/integracion/' + action, {
+    const response = await fetch('https://asistenciabot-webhook-prueba.up.railway.app/integracion/' + action, {
       method: 'POST', redirect: 'error', signal: AbortSignal.timeout(8000),
       headers: { Authorization: 'Bearer ' + env.ASISTENCIA_PILOTO_KEY, 'Content-Type': 'application/json' },
       body: JSON.stringify({ ...payload, line: env.WHATSAPP_PHONE_ID }),
-    }), 'Integración de asistencia');
-    return (await response.json()).handled === true;
+    });
+    if (!response.ok) throw Object.assign(new Error('Integración de asistencia'), { code: 'ASISTENCIA_HTTP_' + response.status });
+    return response.json();
+  }
+
+  async function attendanceReply(event, result) {
+    const { respuesta } = result;
+    if (!respuesta) return result.handled === true;
+    let pending = attendanceReplies.get(event.id);
+    if (!pending) {
+      pending = storage.once('asistencia-respuesta:' + event.id, async () => {
+        const metaId = respuesta.tipo === 'ubicacion'
+          ? await send(event.from, { type: 'interactive', interactive: {
+              type: 'location_request_message', body: { text: respuesta.mensaje }, action: { name: 'send_location' },
+            } })
+          : await sendText(event.from, respuesta.mensaje);
+        if (!metaId) throw new Error('Meta no devolvió el ID de la respuesta de asistencia');
+        await storage.writeState('asistencia-meta-' + metaId, true);
+        console.log('Asistencia WhatsApp: respuesta aceptada por Meta');
+      }).finally(() => attendanceReplies.delete(event.id));
+      attendanceReplies.set(event.id, pending);
+    }
+    await pending;
+    return true;
   }
 
   async function routeAttendance(message) {
@@ -253,15 +276,17 @@ function createWhatsApp(env, sendUpdate, storage) {
     if (message.type === 'text' && typeof message.text?.body === 'string') {
       const text = message.text.body.trim().toUpperCase();
       if (!/^(?:ENTRADA(?:\s+(?:[01]?\d|2[0-3])(?::[0-5]\d)?)?|SALIDA|ESTADO|ACTIVAR AVISOS)$/.test(text)) return false;
-      return attendanceRequest('evento', { ...event, text });
+      return attendanceReply(event, await attendanceRequest('evento', { ...event, text }));
     }
     if (message.type !== 'location') return false;
     const { latitude, longitude } = message.location || {};
     if (!Number.isFinite(latitude) || Math.abs(latitude) > 90 ||
         !Number.isFinite(longitude) || Math.abs(longitude) > 180) return false;
     // La consulta no contiene coordenadas. El servicio vuelve a validar la vigencia al registrar.
-    if (!await attendanceRequest('pendiente', event)) return false;
-    return attendanceRequest('evento', { ...event, location: { latitude, longitude } });
+    const pending = await attendanceRequest('pendiente', event);
+    if (pending.respuesta) return attendanceReply(event, pending);
+    if (!pending.handled) return false;
+    return attendanceReply(event, await attendanceRequest('evento', { ...event, location: { latitude, longitude } }));
   }
 
   function register(app) {
@@ -287,7 +312,15 @@ function createWhatsApp(env, sendUpdate, storage) {
             if (attendanceEnabled && change.field === 'messages') {
               const statuses = (change.value.statuses || []).filter(status =>
                 typeof status.id === 'string' && ['sent', 'delivered', 'read', 'failed'].includes(status.status));
-              if (statuses.length) await attendanceRequest('entrega', { statuses: statuses.map(({ id, status }) => ({ id, status })) });
+              if (env.ASISTENCIA_INTEGRACION === 'padron' && statuses.length) {
+                await attendanceRequest('entrega', { statuses: statuses.map(({ id, status }) => ({ id, status })) });
+              } else {
+                for (const status of statuses) {
+                  if (await storage.readState('asistencia-meta-' + status.id)) {
+                    console.log('Asistencia WhatsApp: estado Meta', status.status, Number(status.errors?.[0]?.code) || 0);
+                  }
+                }
+              }
             }
             if (env.WHATSAPP_TRIP_NOTICES === 'true') {
               for (const status of change.value.statuses || []) {
