@@ -106,14 +106,6 @@ const whatsapp = createWhatsApp(process.env, async (chat, phone, message) => {
   if (isAdmin(chat) || !(await getOperadores())[chat]) return;
   const msg = { chat: { id: chat } };
   const key = 'whatsapp:' + message.id;
-  if (message.type === 'audio') {
-    return serializar(chat, () => storage.once(key, async () => {
-      const sent = await whatsapp.sendText(phone, 'Recibí tu audio. Envíame el dato por escrito o toca Menú de Regis.', {
-        reply_markup: { inline_keyboard: [[{ text: 'Menú de Regis', callback_data: 'regis_menu' }]] },
-      });
-      if (!sent) throw new Error('Meta no confirmó la respuesta al audio');
-    }));
-  }
   const choice = message.interactive?.button_reply?.id || message.interactive?.list_reply?.id || message.button?.payload;
   if (choice && choice !== 'regis_menu') {
     if (!/^(cancelar|mis_viajes|confirmar_viaje|elegir_viaje_\d+|iniciar_gastos|gastos_ok|gastos_repetir|iniciar_carga|carga_ok|carga_repetir|op_diesel|dv_hoy|dv_ok|dv_repetir)$/.test(choice)) return;
@@ -123,8 +115,9 @@ const whatsapp = createWhatsApp(process.env, async (chat, phone, message) => {
     msg.mediaId = message.image.id;
     return dispatch(chat, 'photo', msg, key, phone);
   }
-  if (choice !== 'regis_menu' && message.type !== 'text') return;
-  msg.text = choice === 'regis_menu' ? 'menú' : message.text.body;
+  const abrirMenu = choice === 'regis_menu' || message.type === 'audio';
+  if (!abrirMenu && message.type !== 'text') return;
+  msg.text = abrirMenu ? 'menú' : message.text.body;
   if (/^mis viajes$/i.test(msg.text.trim())) return dispatch(chat, 'callback_query', { message: msg, data: 'mis_viajes' }, key, phone);
   if (msg.text.startsWith('/')) return;
   if (/^(hola|menú|menu)$/i.test(msg.text.trim())) {
