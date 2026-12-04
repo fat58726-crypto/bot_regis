@@ -8,6 +8,7 @@ const { AsyncLocalStorage } = require('node:async_hooks');
 const { randomUUID } = require('node:crypto');
 const { createWhatsApp, createStorage, equal, isPng } = require('./channels');
 const { startTripNotices, noticeForTrip, requestNoticeRetry } = require('./trip-notices');
+const { startOperatorReminders } = require('./operator-reminders');
 const { adminWhatsApp } = require('./whatsapp-admin');
 const { dashboardDevice } = require('./dashboard-device');
 const dashboard   = require('./dashboard');
@@ -1707,6 +1708,9 @@ storage.ready().then(() => app.listen(PORT, async () => {
     if (process.env.WHATSAPP_TRIP_NOTICES === 'true') {
       startTripNotices({ storage, getViajes, getOperadores, whatsapp,
         recoveryFolio: process.env.WHATSAPP_TRIP_RECOVERY_FOLIO });
+    }
+    if (process.env.WHATSAPP_OPERATOR_REMINDERS === 'true') {
+      startOperatorReminders({ storage, getOperadores, whatsapp });
     }
     return;
   }
