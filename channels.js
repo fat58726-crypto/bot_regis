@@ -122,13 +122,31 @@ function createWhatsApp(env, sendUpdate, storage) {
   const details = '\nDestino: {{2}}\nFecha: {{3}}\nHora: {{4}}\nCliente: {{5}}\n';
   const sample = ['42', 'León, Gto.', '02/12/2026', '08:00', 'Cliente de ejemplo'];
 
+  async function openWindow(phone) {
+    const stamp = Math.max(windows.get(phone) || 0, await storage?.readState('window-' + phone) || 0);
+    return Date.now() - stamp < 24 * 60 * 60 * 1000;
+  }
+
+  async function operatorReminder(chat, weekly) {
+    const phone = active && byChat.get(String(chat));
+    if (!phone || !await openWindow(phone)) return null;
+    const text = weekly
+      ? 'Es el cierre de semana. Comparte tus gastos en Regis.'
+      : '¿Necesitas algo?';
+    const button = weekly
+      ? { text: 'Registrar gastos', callback_data: 'iniciar_gastos' }
+      : { text: 'Menú de Regis', callback_data: 'regis_menu' };
+    const id = await sendText(phone, text, { reply_markup: { inline_keyboard: [[button]] } });
+    if (!id) throw new Error('Meta no devolvió el ID del recordatorio');
+    return id;
+  }
+
   async function assignment(chat, trip, kind = 'assigned') {
     const phone = active && byChat.get(String(chat));
     if (!phone) return false;
     const { id, destination, date, time, client } = trip;
     const definition = definitions[kind];
-    const stamp = Math.max(windows.get(phone) || 0, await storage?.readState('window-' + phone) || 0);
-    if (Date.now() - stamp < 24 * 60 * 60 * 1000) {
+    if (await openWindow(phone)) {
       const body = definition.intro + ' #' + id + '\n📍 ' + destination + (kind === 'cancelled' ? '' :
         '\n📅 ' + date + '\n🕐 ' + time + '\n🏭 ' + client);
       const button = kind === 'assigned'
@@ -375,7 +393,7 @@ function createWhatsApp(env, sendUpdate, storage) {
                 const known = windows.get(configuredPhone) || 0;
                 if (Number.isFinite(stamp) && stamp > known) {
                   windows.set(configuredPhone, stamp);
-                  if (env.WHATSAPP_TRIP_NOTICES === 'true') {
+                  if (env.WHATSAPP_TRIP_NOTICES === 'true' || env.WHATSAPP_OPERATOR_REMINDERS === 'true') {
                     const key = 'window-' + configuredPhone;
                     if (stamp > (await storage.readState(key) || 0)) await storage.writeState(key, stamp);
                   }
@@ -429,7 +447,8 @@ function createWhatsApp(env, sendUpdate, storage) {
       }
     });
   }
-  return { register, sendText, assignment, checkTripTemplate, download, isLinked: chat => active && byChat.has(String(chat)) };
+  return { register, sendText, assignment, operatorReminder, checkTripTemplate, download,
+    isLinked: chat => active && byChat.has(String(chat)) };
 }
 
 function createStorage(root) {
