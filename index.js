@@ -106,6 +106,14 @@ const whatsapp = createWhatsApp(process.env, async (chat, phone, message) => {
   if (isAdmin(chat) || !(await getOperadores())[chat]) return;
   const msg = { chat: { id: chat } };
   const key = 'whatsapp:' + message.id;
+  if (message.type === 'audio') {
+    return serializar(chat, () => storage.once(key, async () => {
+      const sent = await whatsapp.sendText(phone, 'Recibí tu audio. Envíame el dato por escrito o toca Menú de Regis.', {
+        reply_markup: { inline_keyboard: [[{ text: 'Menú de Regis', callback_data: 'regis_menu' }]] },
+      });
+      if (!sent) throw new Error('Meta no confirmó la respuesta al audio');
+    }));
+  }
   const choice = message.interactive?.button_reply?.id || message.interactive?.list_reply?.id || message.button?.payload;
   if (choice && choice !== 'regis_menu') {
     if (!/^(cancelar|mis_viajes|confirmar_viaje|elegir_viaje_\d+|iniciar_gastos|gastos_ok|gastos_repetir|iniciar_carga|carga_ok|carga_repetir|op_diesel|dv_hoy|dv_ok|dv_repetir)$/.test(choice)) return;
