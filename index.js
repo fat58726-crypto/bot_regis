@@ -1701,6 +1701,7 @@ app.get('/api/admin/semanal', async (req, res) => {
 //   ARRANQUE
 // ═══════════════════════════════════════════════════════════
 storage.ready().then(() => app.listen(PORT, async () => {
+  whatsapp.startTurnaliaNotices();
   console.log(`🚛 Servidor en puerto ${PORT}`);
   console.log(`Administradores configurados: ${ADMIN_IDS.length}`);
   console.log(vale.disponible() ? `🔎 Lectura automática de vales: ACTIVA (${vale.proveedor()})` : '🔎 Lectura automática de vales: desactivada (falta ANTHROPIC_API_KEY o GEMINI_API_KEY)');
