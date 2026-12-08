@@ -116,12 +116,12 @@ const whatsapp = createWhatsApp(process.env, async (chat, phone, message) => {
     msg.mediaId = message.image.id;
     return dispatch(chat, 'photo', msg, key, phone);
   }
-  const abrirMenu = choice === 'regis_menu' || message.type === 'audio';
+  const abrirMenu = choice === 'regis_menu';
   if (!abrirMenu && message.type !== 'text') return;
   msg.text = abrirMenu ? 'menú' : message.text.body;
   if (/^mis viajes$/i.test(msg.text.trim())) return dispatch(chat, 'callback_query', { message: msg, data: 'mis_viajes' }, key, phone);
   if (msg.text.startsWith('/')) return;
-  if (/^(hola|menú|menu)$/i.test(msg.text.trim())) {
+  if (/^men[uú]$/i.test(msg.text.trim())) {
     return serializar(chat, () => storage.once(key, async () => {
       const state = await getEstado(chat);
       const resume = {
@@ -1037,7 +1037,7 @@ on('message', async (msg) => {
  
     if (isAdmin(chatId)) {
       bot.sendMessage(chatId, '¿Qué necesitas?', MENU_ADMIN);
-    } else {
+    } else if (!incoming.getStore()?.phone) {
       const ops = await getOperadores();
       const op  = ops[String(chatId)];
       if (op) bot.sendMessage(chatId, `¿Qué necesitas, ${op.nombre}?`, MENU_OP);
@@ -1160,7 +1160,7 @@ on('photo', async (msg) => {
       }
       return;
     }
-    bot.sendMessage(chatId, 'Para reportar usa el menú 👇', MENU_OP);
+    if (!incoming.getStore()?.phone) bot.sendMessage(chatId, 'Para reportar usa el menú 👇', MENU_OP);
   } catch(e) {
     console.error('Error procesando foto:', e.code || e.name);
     await bot.sendMessage(chatId, '⚠️ No pude guardar la foto. Vuelve a enviarla.');
