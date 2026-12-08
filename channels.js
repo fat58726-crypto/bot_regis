@@ -263,6 +263,72 @@ function createWhatsApp(env, sendUpdate, storage) {
     return response.json();
   }
 
+  function startTurnaliaNotices() {
+    if (!active || !attendanceEnabled || env.WHATSAPP_TURNALIA_NOTICES !== 'true') return;
+    const cursorKey = 'turnalia-notices-cursor';
+    const clock = new Intl.DateTimeFormat('es-MX', {
+      timeZone: 'America/Mexico_City', dateStyle: 'short', timeStyle: 'short',
+    });
+    let running = false;
+    let connected = false;
+    async function poll() {
+      if (running) return;
+      running = true;
+      try {
+        let since = await storage.readState(cursorKey);
+        const now = Date.now();
+        if (!Number.isSafeInteger(since)) {
+          since = now;
+          await storage.writeState(cursorKey, since);
+        }
+        since = Math.max(since, now - 23 * 3600000);
+        const until = Math.min(now - 10000, since + 600000);
+        if (until <= since) return;
+        const { destination, records } = await attendanceRequest('turnalia', { since, until });
+        if (!/^52\d{6}1786$/.test(destination) || !Array.isArray(records) || records.length > 200) {
+          throw new Error('Respuesta de Turnalia inválida');
+        }
+        if (!connected) console.log('Turnalia WhatsApp: conexión con asistencia verificada');
+        connected = true;
+        for (const record of records) {
+          const { id, name, movement, instant } = record;
+          const time = Date.parse(instant);
+          if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(id) ||
+              typeof name !== 'string' || !name.trim() || name.length > 240 ||
+              !['entrada', 'salida'].includes(movement) || !Number.isFinite(time)) {
+            console.warn('Turnalia WhatsApp: checada inválida omitida');
+            continue;
+          }
+          const key = 'turnalia-notice-' + id;
+          if (await storage.readState(key)) continue;
+          await storage.writeState(key, { status: 'submitting' });
+          try {
+            const values = [name.replace(/\s+/g, ' ').trim(), movement, clock.format(time)];
+            const metaId = await send(destination, { type: 'template', template: {
+              name: 'regis_aviso_asistencia_v1', language: { code: 'es_MX' },
+              components: [{ type: 'body', parameters: values.map(text => ({ type: 'text', text })) }],
+            } });
+            if (!metaId) throw new Error('Falta el ID de WhatsApp');
+            await storage.writeState('asistencia-meta-' + metaId, 'turnalia');
+            await storage.writeState(key, { status: 'accepted', metaId });
+            console.log('Turnalia WhatsApp: aviso aceptado por Meta');
+          } catch (error) {
+            // A timeout can occur after Meta accepted the message; do not send a duplicate.
+            await storage.writeState(key, { status: 'review' });
+            console.warn('Turnalia WhatsApp: revisar envío de aviso', error.code || error.name);
+          }
+        }
+        await storage.writeState(cursorKey, until);
+      } catch (error) {
+        connected = false;
+        console.warn('Turnalia WhatsApp: conexión pendiente', error.code || error.name);
+      } finally {
+        running = false;
+      }
+    }
+    setInterval(poll, 30000).unref();
+  }
+
   async function attendanceReply(event, result) {
     const { respuesta, aviso } = result;
     if (!respuesta) return result.handled === true;
@@ -352,7 +418,7 @@ function createWhatsApp(env, sendUpdate, storage) {
               for (const status of statuses) {
                 const tipo = await storage.readState('asistencia-meta-' + status.id);
                 if (tipo) {
-                  console.log('Asistencia WhatsApp: estado Meta', tipo === 'aviso' ? 'aviso al supervisor' : 'respuesta',
+                  console.log('Asistencia WhatsApp: estado Meta', tipo === 'turnalia' ? 'aviso de Turnalia' : tipo === 'aviso' ? 'aviso al supervisor' : 'respuesta',
                     status.status, Number(status.errors?.[0]?.code) || 0);
                 }
               }
@@ -447,7 +513,7 @@ function createWhatsApp(env, sendUpdate, storage) {
       }
     });
   }
-  return { register, sendText, assignment, operatorReminder, checkTripTemplate, download,
+  return { register, sendText, assignment, startTurnaliaNotices, operatorReminder, checkTripTemplate, download,
     isLinked: chat => active && byChat.has(String(chat)) };
 }
 
