@@ -21,6 +21,9 @@ function createWhatsApp(env, sendUpdate, storage) {
   if (adminPhone && (!/^[1-9]\d{7,14}$/.test(adminPhone) || Object.hasOwn(links, adminPhone))) {
     throw new Error('Número de administración inválido o duplicado');
   }
+  const copyPhone = env.WHATSAPP_RECEIPT_COPY_PHONE || '';
+  if (copyPhone && !/^[1-9]\d{7,14}$/.test(copyPhone)) throw new Error('Número de copias de remisiones inválido');
+  const receiptPhones = [...new Set([adminPhone, copyPhone].filter(Boolean))];
   const byChat = new Map();
   for (const [phone, chat] of Object.entries(links)) {
     if (!/^[1-9]\d{7,14}$/.test(phone) || !/^\d+$/.test(String(chat)) || byChat.has(String(chat))) {
@@ -45,11 +48,11 @@ function createWhatsApp(env, sendUpdate, storage) {
 
   function registeredPhone(phone) {
     if (typeof phone !== 'string' || !phone) return '';
-    if (phone === adminPhone || Object.hasOwn(links, phone)) return phone;
+    if (receiptPhones.includes(phone) || Object.hasOwn(links, phone)) return phone;
     if (env.WHATSAPP_PILOT_ONLY !== 'true') return '';
     const alternative = /^521\d{10}$/.test(phone) ? '52' + phone.slice(3)
       : /^52\d{10}$/.test(phone) ? '521' + phone.slice(2) : '';
-    return alternative && (alternative === adminPhone || Object.hasOwn(links, alternative)) ? alternative : '';
+    return alternative && (receiptPhones.includes(alternative) || Object.hasOwn(links, alternative)) ? alternative : '';
   }
 
   async function send(phone, payload) {
@@ -459,7 +462,7 @@ function createWhatsApp(env, sendUpdate, storage) {
                 const known = windows.get(configuredPhone) || 0;
                 if (Number.isFinite(stamp) && stamp > known) {
                   windows.set(configuredPhone, stamp);
-                  if (env.WHATSAPP_TRIP_NOTICES === 'true' || env.WHATSAPP_OPERATOR_REMINDERS === 'true') {
+                  if (receiptPhones.includes(configuredPhone) || env.WHATSAPP_TRIP_NOTICES === 'true' || env.WHATSAPP_OPERATOR_REMINDERS === 'true') {
                     const key = 'window-' + configuredPhone;
                     if (stamp > (await storage.readState(key) || 0)) await storage.writeState(key, stamp);
                   }
@@ -500,6 +503,12 @@ function createWhatsApp(env, sendUpdate, storage) {
                 }
                 continue;
               }
+              if (configuredPhone === copyPhone && configuredPhone !== adminPhone && !Object.hasOwn(links, configuredPhone)) {
+                if (message.type === 'text' && /^remisiones$/i.test(message.text?.body?.trim() || '')) {
+                  await storage.once('receipt-chat:' + message.id, () => sendText(phone, 'Las remisiones nuevas y las pendientes se enviarán a este chat.'));
+                }
+                continue;
+              }
               const chat = configuredPhone === adminPhone ? 'whatsapp-admin' : String(links[configuredPhone]);
               await sendUpdate(chat, phone, message);
               if (env.WHATSAPP_PILOT_ONLY === 'true') console.log('Webhook WhatsApp procesado para remitente vinculado');
@@ -513,7 +522,7 @@ function createWhatsApp(env, sendUpdate, storage) {
       }
     });
   }
-  async function adminImage(bytes, caption) {
+  async function receiptImage(phone, bytes, caption) {
     const mime = isPng(bytes) ? 'image/png' : 'image/jpeg';
     const form = new FormData();
     form.append('messaging_product', 'whatsapp');
@@ -524,10 +533,10 @@ function createWhatsApp(env, sendUpdate, storage) {
     }), 'WhatsApp adjunto');
     const { id } = await response.json();
     if (!id) throw new Error('Meta no devolvió referencia de adjunto');
-    return send(adminPhone, { type: 'image', image: { id, caption: caption.slice(0, 1024) } });
+    return send(phone, { type: 'image', image: { id, caption: caption.slice(0, 1024) } });
   }
-  return { receiptEnabled: active && !!adminPhone, adminWindow: () => openWindow(adminPhone),
-    adminText: text => sendText(adminPhone, text), adminImage, register, sendText, assignment, startTurnaliaNotices, operatorReminder, checkTripTemplate, download,
+  return { receiptEnabled: active && !!adminPhone, receiptPhones, adminPhone, receiptWindow: openWindow,
+    receiptImage, register, sendText, assignment, startTurnaliaNotices, operatorReminder, checkTripTemplate, download,
     isLinked: chat => active && byChat.has(String(chat)) };
 }
 
