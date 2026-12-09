@@ -5,7 +5,7 @@ const { google }  = require('googleapis');
 const express     = require('express');
 const path        = require('path');
 const { AsyncLocalStorage } = require('node:async_hooks');
-const { randomUUID } = require('node:crypto');
+const { randomUUID, randomBytes, createHmac } = require('node:crypto');
 const { createWhatsApp, createStorage, equal, isPng } = require('./channels');
 const { startTripNotices, noticeForTrip, requestNoticeRetry } = require('./trip-notices');
 const { startOperatorReminders } = require('./operator-reminders');
@@ -102,7 +102,17 @@ async function dispatch(chat, event, data, key, phone) {
 const whatsapp = createWhatsApp(process.env, async (chat, phone, message) => {
   if (chat === 'whatsapp-admin') {
     return serializar(chat, () => storage.once('whatsapp:' + message.id,
-      () => adminWhatsApp({ phone, message, storage, whatsapp, getOperadores, saveViaje })));
+      async () => {
+        if (/^panel$/i.test((message.text?.body || '').trim()) && deviceKey) {
+          const code = randomBytes(32).toString('base64url');
+          await storage.writeState('panel-ticket', {
+            signature: createHmac('sha256', deviceKey).update(code).digest('base64url'),
+            until: Date.now() + 10 * 60000,
+          });
+          return whatsapp.sendText(phone, 'Abre este enlace privado en el navegador que quieres usar. Caduca en 10 minutos y sirve una sola vez.\n' + new URL('/dashboard/acceso#' + code, WEBHOOK_URL).href);
+        }
+        return adminWhatsApp({ phone, message, storage, whatsapp, getOperadores, saveViaje });
+      }));
   }
   if (isAdmin(chat) || !(await getOperadores())[chat]) return;
   const msg = { chat: { id: chat } };
@@ -290,6 +300,35 @@ function isAdmin(chatId)   { return ADMIN_IDS.includes(String(chatId)); }
 function esNumero(t)       { return /^\d+(\.\d+)?$/.test(String(t).trim()); }
 function toNum(v)          { return parseFloat(v) || 0; }
  
+let sendingReceipts = false;
+async function flushReceipts() {
+  if (!whatsapp.receiptEnabled || sendingReceipts) return;
+  sendingReceipts = true;
+  try {
+    if (!await whatsapp.adminWindow()) return;
+    await serializar('admin-receipts', async () => {
+      const queue = await storage.readState('admin-receipts') || [];
+      for (const item of queue) {
+        for (const part of item.parts) {
+          if (part.id) {
+            const state = await storage.readState('delivery-' + part.id);
+            if (['read', 'delivered'].includes(state?.status)) part.done = true;
+            if (state?.status !== 'failed') continue;
+          }
+          if (part.done) continue;
+          const id = part.photo ? await whatsapp.adminImage(await descargarFoto(part.photo), part.title)
+            : await whatsapp.adminText(part.text);
+          if (!id) throw new Error('Meta no confirmó el envío');
+          part.id = id;
+          await storage.writeState('admin-receipts', queue);
+        }
+      }
+      if (queue.length) await storage.writeState('admin-receipts', queue.filter(item => !item.parts.every(part => part.done)));
+    });
+  } catch (error) { console.error('Envío de remisión WhatsApp:', error.code || error.name); }
+  finally { sendingReceipts = false; }
+}
+
 function notificarAdmins(msg, opts = {}) {
   ADMIN_IDS.forEach(id => bot.sendMessage(id, msg, opts).catch(e => console.error('Admin notify error:', e.message)));
 }
@@ -490,6 +529,7 @@ async function guardarRemision(op, viaje, archivos) {
     hoyISO(), op.nombre, op.tracto, viaje.cliente || '', viaje.destino || '',
     viaje.fecha || '', texto || '(solo fotos)', fotos.length ? 'Sí' : 'No', fotos.join('|'),
   ], [String(viaje.idx), viaje.folio || '']);
+  return folio;
 }
 
  
@@ -932,7 +972,20 @@ on('message', async (msg) => {
           bot.sendMessage(chatId, '⚠️ No mandaste nada todavía.\nManda fotos o números primero, luego escribe *listo*', { parse_mode:'Markdown' });
           return;
         }
-        await guardarRemision(op, viaje, archivos);
+        const folio = await guardarRemision(op, viaje, archivos);
+        if (whatsapp.receiptEnabled) {
+          await storage.once('queue-receipt:' + folio, () => serializar('admin-receipts', async () => {
+            const queue = await storage.readState('admin-receipts') || [];
+            if (queue.some(item => item.folio === folio)) return;
+            const title = 'Remisión de ' + op.nombre + ' · Viaje #' + viaje.idx;
+            const details = [title, viaje.cliente, viaje.destino, viaje.fecha, ...archivos.filter(a => a.tipo === 'texto').map(a => a.texto)].filter(Boolean).join('\n');
+            const parts = (details.match(/[\s\S]{1,1800}/gu) || []).map(text => ({ text }));
+            for (const photo of archivos.filter(a => a.tipo === 'foto')) parts.push({ photo: photo.fileId, title });
+            queue.push({ folio, parts });
+            await storage.writeState('admin-receipts', queue);
+          }));
+          flushReceipts();
+        }
         await clearEstado(chatId);
         notificarAdmins(`📋 *Remisión/Caja de ${op.nombre}*\n📍 ${viaje.destino} — ${viaje.fecha}\n🏭 ${viaje.cliente}`, { parse_mode:'Markdown' });
         for (const archivo of archivos) {
@@ -1701,6 +1754,7 @@ app.get('/api/admin/semanal', async (req, res) => {
 //   ARRANQUE
 // ═══════════════════════════════════════════════════════════
 storage.ready().then(() => app.listen(PORT, async () => {
+  if (whatsapp.receiptEnabled) setInterval(flushReceipts, 30000).unref();
   whatsapp.startTurnaliaNotices();
   console.log(`🚛 Servidor en puerto ${PORT}`);
   console.log(`Administradores configurados: ${ADMIN_IDS.length}`);
