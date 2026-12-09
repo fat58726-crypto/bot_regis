@@ -15,17 +15,23 @@ function dashboardDevice(app, { storage, equal, key, enrollment, expires, origin
     }).type('html').send('<!doctype html><meta charset="utf-8"><title>Acceso a Regis</title><p id="estado">Configurando el acceso en este navegador…</p><script>' +
       "const code = location.hash.slice(1); history.replaceState(null, '', location.pathname);" +
       "if (code) fetch(location.pathname, {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({code})}).then(r=>{if(r.ok) location.replace('/dashboard#viajes'); else document.getElementById('estado').textContent='La activación ya se usó o caducó.';}).catch(()=>document.getElementById('estado').textContent='No se pudo activar el navegador.');" +
-      "else document.getElementById('estado').textContent='Este navegador aún no está activado.';" +
+      "else document.getElementById('estado').textContent='Escribe PANEL al bot de Regis desde el WhatsApp de administración y abre el enlace en este navegador.';" +
       '</script>');
   });
 
   app.post('/dashboard/acceso', async (req, res) => {
     res.set('Cache-Control', 'no-store');
-    if (!enrollment || !req.is('application/json') || req.get('origin') !== origin ||
-        Date.now() >= expires || !equal(req.body?.code, enrollment) || enrolling) return res.sendStatus(403);
+    if (!req.is('application/json') || req.get('origin') !== origin ||
+        typeof req.body?.code !== 'string' || req.body.code.length > 256 || enrolling) return res.sendStatus(403);
     enrolling = true;
     try {
-      const lock = 'dashboard-enrollment-' + signature(enrollment);
+      const code = req.body.code;
+      const legacy = enrollment && Date.now() < expires && equal(code, enrollment);
+      if (!legacy) {
+        const ticket = await storage.readState('panel-ticket');
+        if (!ticket || Date.now() >= ticket.until || !equal(signature(code), ticket.signature)) return res.sendStatus(403);
+      }
+      const lock = 'dashboard-enrollment-' + signature(code);
       if (await storage.readState(lock)) return res.sendStatus(403);
       const session = (Date.now() + 90 * 86_400_000) + '.' + randomBytes(24).toString('base64url');
       await storage.writeState(lock, true);
