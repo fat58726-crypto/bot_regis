@@ -79,6 +79,7 @@ test('piloto con Express, Sheets y proveedores simulados', async t => {
   global.fetch = async (url, options) => {
     const href = String(url);
     if (href.startsWith('http://127.0.0.1:')) return nativeFetch(url, options);
+    if (href.endsWith('/789/media')) return Response.json({ id: 'mock-upload' });
     if (href.endsWith('/789/messages')) {
       outbound.push(JSON.parse(options.body));
       return Response.json({ messages: [{ id: 'mock' }] });
@@ -112,12 +113,12 @@ test('piloto con Express, Sheets y proveedores simulados', async t => {
   assert.equal((await call('/dashboard', { headers: panel })).status, 200);
   assert.equal((await call('/webhooks/telegram', { method: 'POST' })).status, pilot ? 404 : 403);
   assert.equal(await (await call('/webhooks/whatsapp?hub.mode=subscribe&hub.verify_token=mock-verify&hub.challenge=abc')).text(), 'abc');
-  assert.equal((await inbound('a', text('Hola'), phone, false)).status, 403);
-  assert.equal((await inbound('a', text('Hola'), '525550000009')).status, 200);
+  assert.equal((await inbound('a', text('Menú'), phone, false)).status, 403);
+  assert.equal((await inbound('a', text('Menú'), '525550000009')).status, 200);
   assert.equal(outbound.length, 0);
-  assert.equal((await inbound('a', text('Hola'))).status, 200);
+  assert.equal((await inbound('a', text('Menú'))).status, 200);
   assert.equal(outbound.at(-1).interactive.action.sections[0].rows.length, 5);
-  await inbound('a', text('Hola'));
+  await inbound('a', text('Menú'));
   assert.equal(outbound.length, 1);
   await inbound('b', button('elegir_viaje_1'), '5215550000001');
   assert.equal(tables.Viajes[1][6], '');
@@ -125,6 +126,7 @@ test('piloto con Express, Sheets y proveedores simulados', async t => {
   assert.equal(tables.Viajes[1][6], 'si');
   await inbound('my-trips', button('mis_viajes'));
   assert.match(outbound.at(-1).interactive.body.text, /Últimos confirmados[\s\S]+#1/);
+  await inbound('admin-window', text('Menú'), '525550000123');
   await inbound('d', { type: 'image', image: { id: '345' } });
   await inbound('e', text('REM-33'));
   failClear = true;
@@ -132,6 +134,9 @@ test('piloto con Express, Sheets y proveedores simulados', async t => {
   assert.equal(tables.Remisiones.length, 2);
   await inbound('g', text('listo'));
   assert.equal(tables.Remisiones.length, 2);
+  for (let i = 0; i < 80 && !outbound.some(m => m.image?.id === 'mock-upload'); i++) await new Promise(r => setTimeout(r, 10));
+  assert.ok(outbound.some(m => m.to === '525550000123' && m.text?.body.includes('REM-33')));
+  assert.ok(outbound.some(m => m.to === '525550000123' && m.image?.id === 'mock-upload'));
   const result = await (await call('/api/admin/remisiones', { headers: panel })).json();
   const photo = result.remisiones[0].fotos;
   assert.match(photo, /^regis_[a-f0-9]{64}$/);
@@ -187,7 +192,7 @@ test('piloto con Express, Sheets y proveedores simulados', async t => {
   assert.match(tables.Diesel[1][9], /^regis_/);
 
   const admin = '525550000123';
-  await inbound('admin-menu', text('Hola'), admin);
+  await inbound('admin-menu', text('Menú'), admin);
   assert.match(outbound.at(-1).interactive.body.text, /administración/);
   const count = tables.Viajes.length;
   await inbound('admin-start', button('admin_new'), admin);
