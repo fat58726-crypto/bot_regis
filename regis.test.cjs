@@ -26,7 +26,7 @@ test('piloto con Express, Sheets y proveedores simulados', async t => {
     WHATSAPP_TOKEN: 'mock-token', WHATSAPP_APP_SECRET: 'mock-secret', WHATSAPP_VERIFY_TOKEN: 'mock-verify',
     WHATSAPP_TRIP_TEMPLATE: 'aviso_viaje',
     WHATSAPP_OPERATORS: '{"5215550000000":"123456","5215550000001":"654321"}',
-    WHATSAPP_ADMIN_PHONE: '525550000123',
+    WHATSAPP_ADMIN_PHONE: '525550000123', WHATSAPP_RECEIPT_COPY_PHONE: '525550000999',
     GOOGLE_CREDENTIALS: '{}', GEMINI_API_KEY: '',
   });
   delete process.env.WEBHOOK_URL;
@@ -126,6 +126,7 @@ test('piloto con Express, Sheets y proveedores simulados', async t => {
   assert.equal(tables.Viajes[1][6], 'si');
   await inbound('my-trips', button('mis_viajes'));
   assert.match(outbound.at(-1).interactive.body.text, /Últimos confirmados[\s\S]+#1/);
+  await inbound('copy-window', text('REMISIONES'), '525550000999');
   await inbound('admin-window', text('Menú'), '525550000123');
   await inbound('d', { type: 'image', image: { id: '345' } });
   await inbound('e', text('REM-33'));
@@ -134,9 +135,11 @@ test('piloto con Express, Sheets y proveedores simulados', async t => {
   assert.equal(tables.Remisiones.length, 2);
   await inbound('g', text('listo'));
   assert.equal(tables.Remisiones.length, 2);
-  for (let i = 0; i < 80 && !outbound.some(m => m.image?.id === 'mock-upload'); i++) await new Promise(r => setTimeout(r, 10));
+  for (let i = 0; i < 80 && !outbound.some(m => m.to === '525550000999' && m.image?.id === 'mock-upload'); i++) await new Promise(r => setTimeout(r, 10));
   assert.ok(outbound.some(m => m.to === '525550000123' && m.text?.body.includes('REM-33')));
   assert.ok(outbound.some(m => m.to === '525550000123' && m.image?.id === 'mock-upload'));
+  assert.ok(outbound.some(m => m.to === '525550000999' && m.text?.body.includes('REM-33')));
+  assert.ok(outbound.some(m => m.to === '525550000999' && m.image?.id === 'mock-upload'));
   const result = await (await call('/api/admin/remisiones', { headers: panel })).json();
   const photo = result.remisiones[0].fotos;
   assert.match(photo, /^regis_[a-f0-9]{64}$/);
