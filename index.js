@@ -305,10 +305,12 @@ async function flushReceipts() {
   if (!whatsapp.receiptEnabled || sendingReceipts) return;
   sendingReceipts = true;
   try {
-    if (!await whatsapp.adminWindow()) return;
     await serializar('admin-receipts', async () => {
       const queue = await storage.readState('admin-receipts') || [];
       for (const item of queue) {
+        const phone = item.phone || whatsapp.adminPhone;
+        if (!whatsapp.receiptPhones.includes(phone) || !await whatsapp.receiptWindow(phone)) continue;
+        try {
         for (const part of item.parts) {
           if (part.id) {
             const state = await storage.readState('delivery-' + part.id);
@@ -316,12 +318,13 @@ async function flushReceipts() {
             if (state?.status !== 'failed') continue;
           }
           if (part.done) continue;
-          const id = part.photo ? await whatsapp.adminImage(await descargarFoto(part.photo), part.title)
-            : await whatsapp.adminText(part.text);
+          const id = part.photo ? await whatsapp.receiptImage(phone, await descargarFoto(part.photo), part.title)
+            : await whatsapp.sendText(phone, part.text);
           if (!id) throw new Error('Meta no confirmó el envío');
           part.id = id;
           await storage.writeState('admin-receipts', queue);
         }
+        } catch (error) { console.error('Remisión pendiente de entrega:', error.code || error.name); }
       }
       if (queue.length) await storage.writeState('admin-receipts', queue.filter(item => !item.parts.every(part => part.done)));
     });
@@ -981,7 +984,7 @@ on('message', async (msg) => {
             const details = [title, viaje.cliente, viaje.destino, viaje.fecha, ...archivos.filter(a => a.tipo === 'texto').map(a => a.texto)].filter(Boolean).join('\n');
             const parts = (details.match(/[\s\S]{1,1800}/gu) || []).map(text => ({ text }));
             for (const photo of archivos.filter(a => a.tipo === 'foto')) parts.push({ photo: photo.fileId, title });
-            queue.push({ folio, parts });
+            for (const phone of whatsapp.receiptPhones) queue.push({ folio, phone, parts: parts.map(part => ({ ...part })) });
             await storage.writeState('admin-receipts', queue);
           }));
           flushReceipts();
