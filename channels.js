@@ -423,7 +423,7 @@ function createWhatsApp(env, sendUpdate, storage) {
                 }
               }
             }
-            if (env.WHATSAPP_TRIP_NOTICES === 'true') {
+            if (adminPhone || env.WHATSAPP_TRIP_NOTICES === 'true') {
               for (const status of change.value.statuses || []) {
                 if (typeof status.id !== 'string' || !['sent', 'delivered', 'read', 'failed'].includes(status.status)) continue;
                 if (status.status === 'failed') {
@@ -513,7 +513,21 @@ function createWhatsApp(env, sendUpdate, storage) {
       }
     });
   }
-  return { register, sendText, assignment, startTurnaliaNotices, operatorReminder, checkTripTemplate, download,
+  async function adminImage(bytes, caption) {
+    const mime = isPng(bytes) ? 'image/png' : 'image/jpeg';
+    const form = new FormData();
+    form.append('messaging_product', 'whatsapp');
+    form.append('type', mime);
+    form.append('file', new Blob([bytes], { type: mime }), isPng(bytes) ? 'remision.png' : 'remision.jpg');
+    const response = checked(await fetch(base + env.WHATSAPP_PHONE_ID + '/media', {
+      method: 'POST', headers, body: form, signal: AbortSignal.timeout(30000),
+    }), 'WhatsApp adjunto');
+    const { id } = await response.json();
+    if (!id) throw new Error('Meta no devolvió referencia de adjunto');
+    return send(adminPhone, { type: 'image', image: { id, caption: caption.slice(0, 1024) } });
+  }
+  return { receiptEnabled: active && !!adminPhone, adminWindow: () => openWindow(adminPhone),
+    adminText: text => sendText(adminPhone, text), adminImage, register, sendText, assignment, startTurnaliaNotices, operatorReminder, checkTripTemplate, download,
     isLinked: chat => active && byChat.has(String(chat)) };
 }
 
