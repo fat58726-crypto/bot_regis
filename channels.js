@@ -41,7 +41,10 @@ function createWhatsApp(env, sendUpdate, storage) {
   const base = 'https://graph.facebook.com/' + env.WHATSAPP_API_VERSION + '/';
   const headers = { Authorization: 'Bearer ' + env.WHATSAPP_TOKEN };
   const windows = new Map();
-  const pricesAdId = env.WHATSAPP_PURITITOGUSTO_AD_ID;
+  const pricesAdIds = new Set([
+    env.WHATSAPP_PURITITOGUSTO_AD_ID,
+    ...(env.WHATSAPP_PURITITOGUSTO_EXTRA_AD_IDS || '').split(',').map(id => id.trim()),
+  ].filter(id => typeof id === 'string' && /^\d+$/.test(id)));
   const pricesReply = env.WHATSAPP_PURITITOGUSTO_PRICES_REPLY;
   const adRepliesInFlight = new Map();
   const consultasEnCurso = new Map();
@@ -442,8 +445,8 @@ function createWhatsApp(env, sendUpdate, storage) {
             }
             for (const message of change.value.messages || []) {
               const phone = message.from;
-              if (pricesAdId && pricesReply && message.id && /^[1-9]\d{7,14}$/.test(phone || '') &&
-                  message.referral?.source_type === 'ad' && message.referral.source_id === pricesAdId) {
+              if (pricesAdIds.size && pricesReply && message.id && /^[1-9]\d{7,14}$/.test(phone || '') &&
+                  message.referral?.source_type === 'ad' && pricesAdIds.has(message.referral.source_id)) {
                 const key = 'purititogusto-ad:' + message.id;
                 let reply = adRepliesInFlight.get(key);
                 if (!reply) {
